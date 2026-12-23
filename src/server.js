@@ -1,4 +1,4 @@
-import "dotenv/config";
+﻿import "dotenv/config";
 import http from "node:http";
 import express from "express";
 import cors from "cors";
@@ -6,7 +6,7 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { Server } from "socket.io";
 import authRoutes from "./routes/auth.routes.js";
-import { checkDatabase } from "./config/db.js";
+import { checkDatabase, runMigrations } from "./config/db.js";
 
 const required = ["DATABASE_URL", "JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"];
 
@@ -26,10 +26,8 @@ if (
 }
 
 const app = express();
-
-// Render reverse proxy configuration.
-// Trust only the immediate proxy instead of trusting arbitrary forwarded headers.
 app.set("trust proxy", 1);
+app.disable("x-powered-by");
 
 const server = http.createServer(app);
 
@@ -37,8 +35,6 @@ const allowedOrigins = (process.env.CORS_ORIGIN || "")
   .split(",")
   .map((v) => v.trim())
   .filter(Boolean);
-
-app.disable("x-powered-by");
 
 app.use(helmet());
 
@@ -100,6 +96,22 @@ io.on("connection", (socket) => {
 
 const port = Number(process.env.PORT || 3000);
 
-server.listen(port, () => {
-  console.log(`NEXORA API listening on ${port}`);
-});
+async function startServer() {
+  try {
+    console.log("Running database migrations...");
+
+    await runMigrations();
+    await checkDatabase();
+
+    console.log("Database connected and migrations verified.");
+
+    server.listen(port, () => {
+      console.log(`NEXORA API listening on ${port}`);
+    });
+  } catch (error) {
+    console.error("NEXORA startup failed:", error);
+    process.exit(1);
+  }
+}
+
+startServer();
