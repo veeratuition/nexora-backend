@@ -257,6 +257,36 @@ router.post('/calls', async (req, res, next) => {
   } catch (error) { return next(error); }
 });
 
+// Keep the static history route before /calls/:id so Express does not
+// interpret the word 'history' as a call UUID.
+router.get('/calls/history', async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.*,a.username caller_username,b.username callee_username
+       FROM call_sessions c JOIN users a ON a.id=c.caller_id JOIN users b ON b.id=c.callee_id
+       WHERE c.caller_id=$1 OR c.callee_id=$1 ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
+    return res.json({ calls: result.rows });
+  } catch (error) { return next(error); }
+});
+
+router.delete('/calls', async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM call_sessions WHERE caller_id=$1 OR callee_id=$1', [uid(req)]);
+    return res.json({ ok: true });
+  } catch (error) { return next(error); }
+});
+
+router.delete('/calls/:id', async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      'DELETE FROM call_sessions WHERE id=$1 AND (caller_id=$2 OR callee_id=$2) RETURNING id',
+      [req.params.id, uid(req)],
+    );
+    if (!result.rowCount) return res.status(404).json({ error: 'CALL_NOT_FOUND' });
+    return res.json({ ok: true });
+  } catch (error) { return next(error); }
+});
+
 router.get('/calls/:id', async (req, res, next) => {
   try {
     const result = await pool.query(
@@ -291,14 +321,5 @@ router.patch('/calls/:id', async (req, res, next) => {
   } catch (error) { return next(error); }
 });
 
-router.get('/calls/history', async (req, res, next) => {
-  try {
-    const result = await pool.query(
-      `SELECT c.*,a.username caller_username,b.username callee_username
-       FROM call_sessions c JOIN users a ON a.id=c.caller_id JOIN users b ON b.id=c.callee_id
-       WHERE c.caller_id=$1 OR c.callee_id=$1 ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
-    return res.json({ calls: result.rows });
-  } catch (error) { return next(error); }
-});
 
 export default router;

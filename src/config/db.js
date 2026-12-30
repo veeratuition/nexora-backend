@@ -3,10 +3,21 @@ import { readFile, readdir } from "node:fs/promises";
 
 const { Pool } = pg;
 
+// Render PostgreSQL may present a certificate chain that is not included in
+// the Node runtime trust store. TLS remains enabled in production. Set
+// PG_SSL_REJECT_UNAUTHORIZED=true only when DATABASE_URL's CA is trusted or
+// PG_SSL_CA_PEM is supplied; otherwise Render's self-signed chain is accepted.
+const sslEnabled = process.env.NODE_ENV === "production";
+const sslCa = process.env.PG_SSL_CA_PEM?.replace(/\\n/g, "\n");
+const sslRejectUnauthorized = process.env.PG_SSL_REJECT_UNAUTHORIZED === "true";
+
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === "production"
-    ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== "false" }
+  ssl: sslEnabled
+    ? {
+        rejectUnauthorized: sslRejectUnauthorized,
+        ...(sslCa ? { ca: sslCa } : {})
+      }
     : false,
   max: 10,
   idleTimeoutMillis: 30_000,
