@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { createHmac } from 'node:crypto';
 import { sendIncomingCallPush } from '../../services/push.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { pool } from '../../config/db.js';
@@ -98,6 +99,85 @@ router.post('/direct/:username', async (req, res, next) => {
     await client.query('ROLLBACK');
     return next(error);
   } finally { client.release(); }
+});
+
+
+// Start or reuse a direct conversation from a profile/contact result.
+async function findOrCreateDirectConversation(client, currentUserId, otherUserId) {
+  if (otherUserId === currentUserId) {
+    const error = new Error('CANNOT_MESSAGE_SELF'); error.status = 400; throw error;
+  }
+  const existing = await client.query(
+    `SELECT c.id FROM conversations c
+     JOIN conversation_members a ON a.conversation_id=c.id AND a.user_id=$1
+     JOIN conversation_members b ON b.conversation_id=c.id AND b.user_id=$2
+     WHERE c.kind='direct'
+       AND (SELECT COUNT(*) FROM conversation_members x WHERE x.conversation_id=c.id)=2
+     LIMIT 1`, [currentUserId, otherUserId]);
+  if (existing.rows[0]) return existing.rows[0].id;
+  const created = await client.query(
+    "INSERT INTO conversations(kind,created_by) VALUES('direct',$1) RETURNING id", [currentUserId]);
+  const conversationId = created.rows[0].id;
+  await client.query(
+    'INSERT INTO conversation_members(conversation_id,user_id) VALUES($1,$2),($1,$3)',
+    [conversationId, currentUserId, otherUserId]);
+  return conversationId;
+}
+
+router.post('/conversations', async (req, res, next) => {
+  const participantIds = req.body?.participantIds;
+  if (!Array.isArray(participantIds) || participantIds.length !== 1 || typeof participantIds[0] !== 'string') {
+    return res.status(400).json({ error: 'INVALID_DIRECT_CONVERSATION' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const target = await client.query('SELECT id FROM users WHERE id::text=$1', [participantIds[0]]);
+    if (!target.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'USER_NOT_FOUND' }); }
+    const conversationId = await findOrCreateDirectConversation(client, uid(req), target.rows[0].id);
+    await client.query('COMMIT');
+    return res.status(201).json({ id: conversationId });
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch {}
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    return next(error);
+  } finally { client.release(); }
+});
+
+router.post('/direct-by-phone', async (req, res, next) => {
+  const phone = String(req.body?.phoneNumber || '').replace(/[\s()-]/g, '');
+  if (!/^\+?[1-9]\d{7,14}$/.test(phone)) return res.status(400).json({ error: 'INVALID_PHONE_NUMBER' });
+  const secret = process.env.CONTACT_MATCH_SECRET;
+  if (!secret) return res.status(503).json({ error: 'CONTACT_MATCH_NOT_CONFIGURED' });
+  const normalized = phone.startsWith('+') ? phone : `+${phone}`;
+  const hash = createHmac('sha256', secret).update(normalized).digest('hex');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const target = await client.query('SELECT id FROM users WHERE phone_hash=$1', [hash]);
+    if (!target.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'USER_NOT_FOUND' }); }
+    const conversationId = await findOrCreateDirectConversation(client, uid(req), target.rows[0].id);
+    await client.query('COMMIT');
+    return res.status(201).json({ id: conversationId });
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch {}
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    return next(error);
+  } finally { client.release(); }
+});
+
+router.get('/conversations/:id', async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.id,c.kind,c.title,c.updated_at,
+        COALESCE((SELECT json_agg(json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key))
+          FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
+          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2),'[]'::json) AS participants
+       FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
+       WHERE c.id=$1 AND cm.user_id=$2`, [req.params.id, uid(req)]);
+    if (!result.rowCount) return res.sendStatus(404);
+    return res.json({ conversation: result.rows[0] });
+  } catch (error) { return next(error); }
 });
 
 router.get('/:id/messages', async (req, res, next) => {

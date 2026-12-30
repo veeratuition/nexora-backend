@@ -57,19 +57,47 @@ const postSelection = `
   FROM posts p JOIN users u ON u.id = p.author_id`;
 
 export async function createPost(req, res, next) {
+  const client = await pool.connect();
   try {
-    const input = postCreateSchema.parse(req.body);
-    const created = await pool.query(
-      `INSERT INTO posts (author_id, caption, visibility)
-       VALUES ($1, $2, $3) RETURNING id`,
-      [req.user.sub, input.caption, input.visibility]
-    );
-    const result = await pool.query(`${postSelection} WHERE p.id = $2`, [req.user.sub, created.rows[0].id]);
-    return res.status(201).json({ post: result.rows[0] });
+    const caption = String(req.body?.caption ?? req.body?.text ?? '').trim();
+    const visibility = req.body?.visibility === 'followers' ? 'followers' : 'public';
+    const kind = req.body?.type === 'reel' ? 'reel' : 'post';
+    const mediaIds = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
+    if (caption.length > 2200 || (!caption && mediaIds.length === 0)) {
+      return res.status(400).json({ error: 'INVALID_POST_CONTENT' });
+    }
+    if (mediaIds.length > 10 || mediaIds.some((key) => typeof key !== 'string' || !key.startsWith(`${kind}/${req.user.sub}/`))) {
+      return res.status(400).json({ error: 'INVALID_POST_MEDIA' });
+    }
+    await client.query('BEGIN');
+    if (kind === 'reel') {
+      if (mediaIds.length !== 1) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'REEL_REQUIRES_ONE_VIDEO' }); }
+      const reel = await client.query(
+        `INSERT INTO reels(author_id,caption,media_key,processing_status)
+         VALUES($1,$2,$3,'ready') RETURNING id,caption,media_key,created_at`,
+        [req.user.sub, caption, mediaIds[0]]);
+      await client.query('COMMIT');
+      return res.status(201).json({ id: reel.rows[0].id, reel: reel.rows[0] });
+    }
+    const created = await client.query(
+      `INSERT INTO posts (author_id, caption, visibility) VALUES ($1, $2, $3) RETURNING id`,
+      [req.user.sub, caption, visibility]);
+    const postId = created.rows[0].id;
+    for (const key of mediaIds) {
+      const extension = key.split('.').pop()?.toLowerCase();
+      const mediaType = ['mp4','mov'].includes(extension) ? 'video' : 'image';
+      const mimeType = mediaType === 'video' ? (extension === 'mov' ? 'video/quicktime' : 'video/mp4') : `image/${extension === 'jpg' ? 'jpeg' : extension}`;
+      await client.query(
+        `INSERT INTO post_media(post_id,storage_key,media_type,mime_type,byte_size)
+         VALUES($1,$2,$3,$4,1)`, [postId, key, mediaType, mimeType]);
+    }
+    await client.query('COMMIT');
+    const result = await pool.query(`${postSelection} WHERE p.id = $2`, [req.user.sub, postId]);
+    return res.status(201).json({ id: postId, post: result.rows[0] });
   } catch (error) {
-    if (error.name === "ZodError") return res.status(400).json({ error: "VALIDATION_ERROR", details: error.issues });
+    try { await client.query('ROLLBACK'); } catch {}
     return next(error);
-  }
+  } finally { client.release(); }
 }
 
 export async function getFeed(req, res, next) {

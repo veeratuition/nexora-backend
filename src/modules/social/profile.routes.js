@@ -33,7 +33,27 @@ router.get("/me", async (req, res, next) => {
       [req.user.sub]
     );
     if (!result.rows[0]) return res.status(404).json({ error: "PROFILE_NOT_FOUND" });
-    return res.json({ profile: result.rows[0] });
+    const row = result.rows[0];
+    const publicBase = (process.env.MEDIA_PUBLIC_BASE_URL || "").replace(/\/$/, "");
+    const mediaUrl = (key) => key && publicBase
+      ? `${publicBase}/${String(key).split("/").map(encodeURIComponent).join("/")}`
+      : null;
+    return res.json({ profile: {
+      ...row,
+      displayName: row.display_name,
+      avatarKey: row.avatar_key,
+      coverKey: row.cover_key,
+      avatarUrl: mediaUrl(row.avatar_key),
+      photoUrl: mediaUrl(row.avatar_key),
+      coverUrl: mediaUrl(row.cover_key),
+      isPrivate: row.is_private,
+      followersCount: row.followers_count,
+      followingCount: row.following_count,
+      postCount: row.posts_count,
+      isFollowing: false,
+      followRequested: false,
+      canViewPrivateContent: true
+    }});
   } catch (error) { return next(error); }
 });
 router.put("/:username/follow", followUser);
@@ -46,7 +66,7 @@ router.get("/:username/posts", async (req, res, next) => {
       `SELECT p.id,p.caption,p.created_at,u.username,
         COALESCE((SELECT json_agg(json_build_object('key',pm.storage_key,'type',pm.media_type,'mimeType',pm.mime_type) ORDER BY pm.created_at) FROM post_media pm WHERE pm.post_id=p.id),'[]'::json) AS media
        FROM posts p JOIN users u ON u.id=p.author_id
-       WHERE u.username=$2 AND p.deleted_at IS NULL
+       WHERE (u.username=$2 OR u.id::text=$2) AND p.deleted_at IS NULL
          AND (p.author_id=$1 OR p.visibility='public' OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=p.author_id))
        ORDER BY p.created_at DESC LIMIT 100`, [req.user.sub, req.params.username.toLowerCase()]);
     return res.json({ posts: result.rows });

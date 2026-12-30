@@ -83,22 +83,6 @@ app.use("/api/groups", apiLimiter, groupRoutes);
 app.use("/api/privacy", apiLimiter, privacyRoutes);
 app.use("/api/contacts", apiLimiter, contactsRoutes);
 
-// Explicit liveness/readiness endpoints used by the Flutter startup gate.
-// Liveness must not depend on PostgreSQL; readiness verifies the DB connection.
-app.get("/health/live", (_req, res) => {
-  res.status(200).json({ status: "ok", service: "nexora-api" });
-});
-
-app.get("/health/ready", async (_req, res) => {
-  try {
-    await checkDatabase();
-    res.status(200).json({ status: "ready", service: "nexora-api", database: "connected" });
-  } catch (error) {
-    console.error("Readiness check database failure:", error.message);
-    res.status(503).json({ status: "not_ready", service: "nexora-api", database: "unavailable" });
-  }
-});
-
 app.get("/health", async (_req, res) => {
   try {
     await checkDatabase();

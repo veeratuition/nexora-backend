@@ -2,21 +2,29 @@ import { pool } from "../../config/db.js";
 import { z } from "zod";
 
 const storyIdSchema = z.string().uuid();
-const createStorySchema = z.object({ caption: z.string().trim().min(1).max(500) }).strict();
+const createStorySchema = z.object({ caption: z.string().trim().max(500).optional(), mediaId: z.string().optional(), audience: z.enum(['followers', 'everyone']).optional() }).strict();
 const reactionSchema = z.object({ reaction: z.string().trim().min(1).max(32) }).strict();
 
 export async function createTextStory(req, res, next) {
   try {
     const input = createStorySchema.parse(req.body);
+    const caption = (input.caption ?? '').trim();
+    const mediaKey = input.mediaId ?? null;
+    if (mediaKey && !mediaKey.startsWith(`story/${req.user.sub}/`)) {
+      return res.status(400).json({ error: 'INVALID_STORY_MEDIA' });
+    }
+    if (!mediaKey && !caption) return res.status(400).json({ error: 'STORY_CONTENT_REQUIRED' });
+    const extension = mediaKey?.split('.').pop()?.toLowerCase();
+    const mediaType = mediaKey ? (['mp4','mov'].includes(extension) ? 'video' : 'image') : 'text';
     const result = await pool.query(
-      `INSERT INTO stories (author_id, caption, media_type, expires_at)
-       VALUES ($1, $2, 'text', NOW() + INTERVAL '24 hours')
-       RETURNING id, caption, media_type, created_at, expires_at`,
-      [req.user.sub, input.caption]
+      `INSERT INTO stories (author_id, caption, media_key, media_type, expires_at)
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '24 hours')
+       RETURNING id, caption, media_key, media_type, created_at, expires_at`,
+      [req.user.sub, caption, mediaKey, mediaType]
     );
     return res.status(201).json({ story: result.rows[0] });
   } catch (error) {
-    if (error.name === "ZodError") return res.status(400).json({ error: "VALIDATION_ERROR", details: error.issues });
+    if (error.name === 'ZodError') return res.status(400).json({ error: 'VALIDATION_ERROR', details: error.issues });
     return next(error);
   }
 }
