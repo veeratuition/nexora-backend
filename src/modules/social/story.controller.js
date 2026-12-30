@@ -5,6 +5,51 @@ const storyIdSchema = z.string().uuid();
 const createStorySchema = z.object({ caption: z.string().trim().max(500).optional(), mediaId: z.string().optional(), audience: z.enum(['followers', 'everyone']).optional() }).strict();
 const reactionSchema = z.object({ reaction: z.string().trim().min(1).max(32) }).strict();
 
+function storyMediaUrl(key) {
+  const base = (process.env.MEDIA_PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+  if (!base || !key) return null;
+  return `${base}/${String(key).split('/').map(encodeURIComponent).join('/')}`;
+}
+
+function serializeStory(row, viewerId) {
+  const mediaKey = row.media_key ?? row.mediaKey ?? null;
+  const mediaType = row.media_type ?? row.mediaType ?? (mediaKey ? 'image' : 'text');
+  const url = storyMediaUrl(mediaKey);
+  const ownerId = row.author_id ?? row.authorId;
+  const username = row.username ?? row.owner_username ?? null;
+  const avatarKey = row.avatar_key ?? row.avatarKey ?? null;
+  const ownerPhotoUrl = storyMediaUrl(avatarKey);
+  return {
+    id: row.id,
+    caption: row.caption ?? '',
+    createdAt: row.created_at ?? row.createdAt,
+    expiresAt: row.expires_at ?? row.expiresAt,
+    isViewed: row.is_viewed ?? row.isViewed ?? false,
+    isReacted: row.is_reacted ?? row.isReacted ?? false,
+    viewerCount: row.viewer_count ?? row.viewerCount ?? null,
+    isMine: ownerId === viewerId,
+    owner: {
+      id: ownerId,
+      username,
+      displayName: row.display_name ?? row.displayName ?? username,
+      photoUrl: ownerPhotoUrl,
+      avatarKey,
+    },
+    media: {
+      id: mediaKey,
+      key: mediaKey,
+      mediaKey,
+      url,
+      playbackUrl: url,
+      downloadUrl: url,
+      contentType: mediaType === 'video'
+        ? (String(mediaKey || '').toLowerCase().endsWith('.mov') ? 'video/quicktime' : 'video/mp4')
+        : (mediaType === 'image' ? 'image/jpeg' : 'text/plain'),
+      mediaType,
+    },
+  };
+}
+
 export async function createTextStory(req, res, next) {
   try {
     const input = createStorySchema.parse(req.body);
@@ -22,7 +67,7 @@ export async function createTextStory(req, res, next) {
        RETURNING id, caption, media_key, media_type, created_at, expires_at`,
       [req.user.sub, caption, mediaKey, mediaType]
     );
-    return res.status(201).json({ story: result.rows[0] });
+    return res.status(201).json({ story: serializeStory({ ...result.rows[0], author_id: req.user.sub }, req.user.sub) });
   } catch (error) {
     if (error.name === 'ZodError') return res.status(400).json({ error: 'VALIDATION_ERROR', details: error.issues });
     return next(error);
@@ -55,7 +100,8 @@ export async function listStories(req, res, next) {
        ORDER BY s.created_at DESC`,
       [req.user.sub]
     );
-    return res.json({ stories: result.rows });
+    const stories = result.rows.map((row) => serializeStory(row, req.user.sub));
+    return res.json({ stories, items: stories, nextCursor: null });
   } catch (error) {
     return next(error);
   }
@@ -67,7 +113,7 @@ export async function viewStory(req, res, next) {
     if (!parsedId.success) return res.status(400).json({ error: "INVALID_STORY_ID" });
     const visible = await pool.query(
       `SELECT s.id, s.author_id, s.caption, s.media_key, s.media_type, s.created_at, s.expires_at,
-              u.username, u.display_name
+              u.username, u.display_name, u.avatar_key
        FROM stories s JOIN users u ON u.id = s.author_id
        WHERE s.id = $2 AND s.expires_at > NOW()
          AND (s.author_id = $1 OR EXISTS (
@@ -89,7 +135,7 @@ export async function viewStory(req, res, next) {
         [story.id, req.user.sub]
       );
     }
-    return res.json({ story });
+    return res.json({ story: serializeStory(story, req.user.sub) });
   } catch (error) {
     return next(error);
   }
