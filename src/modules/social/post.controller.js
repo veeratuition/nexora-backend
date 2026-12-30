@@ -46,6 +46,29 @@ async function canViewPost(db, viewerId, postId) {
   return result.rowCount > 0;
 }
 
+
+function publicMediaUrl(key) {
+  const base = (process.env.MEDIA_PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+  if (!base || !key) return null;
+  return `${base}/${String(key).split('/').map(encodeURIComponent).join('/')}`;
+}
+function serializePost(row) {
+  const mediaRows = Array.isArray(row.media) ? row.media : [];
+  const media = mediaRows.map((item) => {
+    const key = item.key ?? item.storage_key ?? item.storageKey;
+    const mimeType = item.mimeType ?? item.mime_type ?? (item.type === 'video' ? 'video/mp4' : 'image/jpeg');
+    const url = item.url ?? publicMediaUrl(key);
+    return { ...item, id: key, key, url, playbackUrl: url, downloadUrl: url,
+      contentType: mimeType, mimeType, mediaType: item.type ?? item.media_type ?? 'image' };
+  });
+  const author = { id: row.author_id, username: row.username, displayName: row.display_name,
+    photoUrl: publicMediaUrl(row.avatar_key), avatarUrl: publicMediaUrl(row.avatar_key), avatarKey: row.avatar_key };
+  return { ...row, authorId: row.author_id, author, caption: row.caption ?? '', media,
+    likeCount: Number(row.likes_count ?? row.likeCount ?? 0), commentCount: Number(row.comments_count ?? row.commentCount ?? 0),
+    likedByMe: row.is_liked === true, savedByMe: row.is_saved === true,
+    createdAt: row.created_at, updatedAt: row.updated_at };
+}
+
 const postSelection = `
   SELECT p.id, p.author_id, p.caption, p.visibility, p.created_at, p.updated_at,
          u.username, u.display_name, u.avatar_key,
@@ -93,7 +116,8 @@ export async function createPost(req, res, next) {
     }
     await client.query('COMMIT');
     const result = await pool.query(`${postSelection} WHERE p.id = $2`, [req.user.sub, postId]);
-    return res.status(201).json({ id: postId, post: result.rows[0] });
+    const post = serializePost(result.rows[0]);
+    return res.status(201).json({ id: postId, post, data: post });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch {}
     return next(error);
@@ -127,9 +151,9 @@ export async function getFeed(req, res, next) {
       [req.user.sub, page.cursor?.createdAt ?? null, page.cursor?.id ?? null, page.limit + 1]
     );
     const hasMore = result.rows.length > page.limit;
-    const posts = hasMore ? result.rows.slice(0, page.limit) : result.rows;
+    const posts = (hasMore ? result.rows.slice(0, page.limit) : result.rows).map(serializePost);
     return res.json({
-      posts,
+      posts, items: posts,
       nextCursor: hasMore ? createCursor(posts.at(-1)) : null
     });
   } catch (error) {

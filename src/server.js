@@ -159,9 +159,11 @@ io.on("connection", (socket) => {
         "SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2",
         [conversationId, socket.data.userId],
       );
-      if (member.rowCount) socket.to(`conversation:${conversationId}`).emit("typing:update", {
-        conversationId, userId: socket.data.userId, typing: true,
-      });
+      if (member.rowCount) {
+        const payload = { conversationId, userId: socket.data.userId, uid: socket.data.userId, typing: true };
+        socket.to(`conversation:${conversationId}`).emit("typing:update", payload);
+        socket.to(`conversation:${conversationId}`).emit("typing:changed", payload);
+      }
     } catch (error) { console.error("Typing authorization failed:", error.message); }
   });
   socket.on("typing:stop", async ({ conversationId } = {}) => {
@@ -171,9 +173,11 @@ io.on("connection", (socket) => {
         "SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2",
         [conversationId, socket.data.userId],
       );
-      if (member.rowCount) socket.to(`conversation:${conversationId}`).emit("typing:update", {
-        conversationId, userId: socket.data.userId, typing: false,
-      });
+      if (member.rowCount) {
+        const payload = { conversationId, userId: socket.data.userId, uid: socket.data.userId, typing: false };
+        socket.to(`conversation:${conversationId}`).emit("typing:update", payload);
+        socket.to(`conversation:${conversationId}`).emit("typing:changed", payload);
+      }
     } catch (error) { console.error("Typing authorization failed:", error.message); }
   });
   socket.on("message:delivered", async ({ conversationId, messageId } = {}) => {

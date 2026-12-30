@@ -11,6 +11,36 @@ const emitToConversation = (req, conversationId, event, payload) => {
   req.app.get('io')?.to(`conversation:${conversationId}`).emit(event, payload);
 };
 
+
+function publicMediaUrl(key) {
+  const base = (process.env.MEDIA_PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
+  if (!base || !key) return null;
+  return `${base}/${String(key).split('/').map(encodeURIComponent).join('/')}`;
+}
+function mediaContentType(key, messageType) {
+  const ext = String(key || '').split('.').pop()?.toLowerCase();
+  if (messageType === 'video' || ['mp4','mov','m4v','webm'].includes(ext)) return ext === 'mov' ? 'video/quicktime' : 'video/mp4';
+  if (messageType === 'audio' || ['m4a','aac','mp3','ogg','wav'].includes(ext)) return 'audio/mpeg';
+  const types = { jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', webp:'image/webp', pdf:'application/pdf' };
+  return types[ext] || (messageType === 'file' ? 'application/octet-stream' : 'image/jpeg');
+}
+function serializeMessage(row) {
+  const keys = Array.isArray(row.media_keys) && row.media_keys.length
+    ? row.media_keys : (row.media_key ? [row.media_key] : []);
+  const media = keys.map((key) => ({ id: key, key, mediaKey: key, url: publicMediaUrl(key),
+    playbackUrl: publicMediaUrl(key), downloadUrl: publicMediaUrl(key),
+    contentType: mediaContentType(key, row.message_type), mediaType: row.message_type }));
+  const deleted = Boolean(row.deleted_at);
+  const replyTo = row.reply_to_id ? { id: row.reply_to_id, text: row.reply_body || '', senderId: row.reply_sender_id || null, deletedAt: Boolean(row.reply_deleted_at) } : null;
+  return { id: row.id, conversationId: row.conversation_id, senderId: row.sender_id,
+    sender: { id: row.sender_id, username: row.username || null, displayName: row.display_name || null },
+    text: deleted ? '' : (row.body || ''), body: deleted ? '' : (row.body || ''),
+    messageType: row.message_type, mediaId: keys[0] || null, mediaIds: keys,
+    media, replyTo, createdAt: row.created_at, editedAt: row.edited_at,
+    deletedAt: row.deleted_at, deliveredAt: row.delivered_at, readAt: row.read_at,
+    clientMessageId: row.client_message_id };
+}
+
 async function isMember(conversationId, userId, db = pool) {
   const result = await db.query(
     'SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2',
@@ -192,20 +222,24 @@ router.get('/conversations/:id', async (req, res, next) => {
 
 router.get('/:id/messages', async (req, res, next) => {
   try {
-    if (!await isMember(req.params.id, uid(req))) return res.sendStatus(404);
+    const conversationId = req.params.id;
+    if (!await isMember(conversationId, uid(req))) return res.sendStatus(404);
     const before = req.query.before || null;
     const result = await pool.query(
       `SELECT m.*,u.username,u.display_name,
-        (SELECT mr.delivered_at FROM message_receipts mr
-         WHERE mr.message_id=m.id AND mr.user_id=$2) AS delivered_at,
-        (SELECT mr.read_at FROM message_receipts mr
-         WHERE mr.message_id=m.id AND mr.user_id=$2) AS read_at
+        reply.id AS reply_to_id, reply.body AS reply_body, reply.sender_id AS reply_sender_id,
+        reply.deleted_at AS reply_deleted_at,
+        (SELECT mr.delivered_at FROM message_receipts mr WHERE mr.message_id=m.id AND mr.user_id=$2) AS delivered_at,
+        (SELECT mr.read_at FROM message_receipts mr WHERE mr.message_id=m.id AND mr.user_id=$2) AS read_at
        FROM messages m JOIN users u ON u.id=m.sender_id
-       WHERE m.conversation_id=$1 AND m.deleted_at IS NULL
+       LEFT JOIN messages reply ON reply.id=m.reply_to
+       WHERE m.conversation_id=$1
          AND ($3::timestamptz IS NULL OR m.created_at<$3)
+         AND NOT EXISTS (SELECT 1 FROM message_hidden_for h WHERE h.message_id=m.id AND h.user_id=$2)
        ORDER BY m.created_at DESC,m.id DESC LIMIT 50`,
-      [req.params.id, uid(req), before]);
-    return res.json({ messages: result.rows.reverse() });
+      [conversationId, uid(req), before]);
+    const messages = result.rows.reverse().map(serializeMessage);
+    return res.json({ messages, items: messages, nextCursor: null });
   } catch (error) { return next(error); }
 });
 
@@ -213,74 +247,128 @@ router.post('/:id/messages', async (req, res, next) => {
   const client = await pool.connect();
   try {
     const conversationId = req.params.id;
-    if (!await isMember(conversationId, uid(req), client)) {
-      return res.sendStatus(404);
-    }
-    const body = String(req.body?.body || '').trim();
-    const type = req.body?.messageType || 'text';
-    const mediaKey = req.body?.mediaKey || null;
-    const clientMessageId = req.body?.clientMessageId == null
-      ? null : String(req.body.clientMessageId).slice(0, 100);
-    if (!body && !mediaKey) return res.status(400).json({ error: 'EMPTY_MESSAGE' });
+    if (!await isMember(conversationId, uid(req), client)) return res.sendStatus(404);
+    const body = String(req.body?.body ?? req.body?.text ?? '').trim();
+    const suppliedKeys = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
+    const mediaKey = req.body?.mediaKey || req.body?.mediaId || suppliedKeys[0] || null;
+    const mediaKeys = [...new Set([...(suppliedKeys.filter((v) => typeof v === 'string')), ...(mediaKey ? [mediaKey] : [])])];
+    const inferredType = mediaKey ? ( /\.(mp4|mov|m4v|webm)$/i.test(mediaKey) ? 'video' : /\.(m4a|aac|mp3|ogg|wav)$/i.test(mediaKey) ? 'audio' : 'image') : 'text';
+    const type = req.body?.messageType || inferredType;
+    const replyToMessageId = req.body?.replyToMessageId || req.body?.replyTo || null;
+    const clientMessageId = req.body?.clientMessageId == null ? null : String(req.body.clientMessageId).slice(0, 100);
+    if (!body && mediaKeys.length === 0) return res.status(400).json({ error: 'EMPTY_MESSAGE' });
     if (body.length > 10000) return res.status(400).json({ error: 'MESSAGE_TOO_LONG' });
-    if (!['text', 'image', 'video', 'audio', 'file'].includes(type)) {
-      return res.status(400).json({ error: 'INVALID_MESSAGE_TYPE' });
+    if (!['text', 'image', 'video', 'audio', 'file'].includes(type)) return res.status(400).json({ error: 'INVALID_MESSAGE_TYPE' });
+    if (mediaKeys.length > 25 || mediaKeys.some((key) => !key.startsWith(`chat/${uid(req)}/`) || key.length > 1024)) return res.status(400).json({ error: 'INVALID_MEDIA_KEY' });
+    if (replyToMessageId) {
+      const reply = await client.query('SELECT id FROM messages WHERE id=$1 AND conversation_id=$2 AND deleted_at IS NULL', [replyToMessageId, conversationId]);
+      if (!reply.rowCount) return res.status(404).json({ error: 'REPLY_MESSAGE_NOT_FOUND' });
     }
-    if (mediaKey && (typeof mediaKey !== 'string' || mediaKey.length > 1024)) {
-      return res.status(400).json({ error: 'INVALID_MEDIA_KEY' });
-    }
-
     await client.query('BEGIN');
-    let result;
-    let created = true;
+    let result; let created = true;
     if (clientMessageId) {
       result = await client.query(
-        `INSERT INTO messages(conversation_id,sender_id,message_type,body,media_key,client_message_id)
-         VALUES($1,$2,$3,$4,$5,$6)
-         ON CONFLICT(sender_id,client_message_id) WHERE client_message_id IS NOT NULL
-         DO NOTHING RETURNING *`,
-        [conversationId, uid(req), type, body, mediaKey, clientMessageId]);
+        `INSERT INTO messages(conversation_id,sender_id,message_type,body,media_key,media_keys,reply_to,client_message_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT(sender_id,client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING RETURNING *`,
+        [conversationId, uid(req), type, body, mediaKeys[0] || null, mediaKeys, replyToMessageId, clientMessageId]);
       if (!result.rowCount) {
         created = false;
-        result = await client.query(
-          'SELECT * FROM messages WHERE sender_id=$1 AND client_message_id=$2',
-          [uid(req), clientMessageId]);
+        result = await client.query('SELECT * FROM messages WHERE sender_id=$1 AND client_message_id=$2', [uid(req), clientMessageId]);
       }
     } else {
       result = await client.query(
-        `INSERT INTO messages(conversation_id,sender_id,message_type,body,media_key)
-         VALUES($1,$2,$3,$4,$5) RETURNING *`,
-        [conversationId, uid(req), type, body, mediaKey]);
+        `INSERT INTO messages(conversation_id,sender_id,message_type,body,media_key,media_keys,reply_to)
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [conversationId, uid(req), type, body, mediaKeys[0] || null, mediaKeys, replyToMessageId]);
     }
-    const message = result.rows[0];
-    if (message.conversation_id !== conversationId) {
+    const messageRow = result.rows[0];
+    if (!messageRow || messageRow.conversation_id !== conversationId) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' });
     }
     await client.query('UPDATE conversations SET updated_at=NOW() WHERE id=$1', [conversationId]);
-    const recipients = await client.query(
-      `SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND user_id<>$2`,
-      [conversationId, uid(req)]);
+    const recipients = await client.query('SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND user_id<>$2', [conversationId, uid(req)]);
     await client.query(
       `INSERT INTO message_receipts(message_id,user_id,delivered_at)
-       SELECT $1,user_id,NOW() FROM conversation_members
-       WHERE conversation_id=$2 AND user_id<>$3
-       ON CONFLICT(message_id,user_id) DO NOTHING`,
-      [message.id, conversationId, uid(req)]);
+       SELECT $1,user_id,NOW() FROM conversation_members WHERE conversation_id=$2 AND user_id<>$3
+       ON CONFLICT(message_id,user_id) DO NOTHING`, [messageRow.id, conversationId, uid(req)]);
     await client.query('COMMIT');
-
-    const payload = { message, conversationId, senderId: uid(req) };
+    const full = await pool.query(
+      `SELECT m.*,u.username,u.display_name,reply.id AS reply_to_id,reply.body AS reply_body,reply.sender_id AS reply_sender_id,reply.deleted_at AS reply_deleted_at
+       FROM messages m JOIN users u ON u.id=m.sender_id LEFT JOIN messages reply ON reply.id=m.reply_to WHERE m.id=$1`, [messageRow.id]);
+    const message = serializeMessage(full.rows[0] || messageRow);
+    const payload = { message, ...message, conversationId, senderId: uid(req) };
     emitToConversation(req, conversationId, 'message:new', payload);
-    for (const recipient of recipients.rows) {
-      req.app.get('io')?.to(`user:${recipient.user_id}`).emit('conversation:updated', {
-        conversationId, message,
-      });
-    }
-    return res.status(created ? 201 : 200).json({ message, deduplicated: !created });
+    emitToConversation(req, conversationId, 'message:created', payload);
+    for (const recipient of recipients.rows) req.app.get('io')?.to(`user:${recipient.user_id}`).emit('conversation:updated', { conversationId, message });
+    return res.status(created ? 201 : 200).json({ message, data: message, deduplicated: !created });
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch { /* transaction may already be closed */ }
+    try { await client.query('ROLLBACK'); } catch {}
     return next(error);
   } finally { client.release(); }
+});
+
+router.post('/:id/messages/delivered-batch', async (req, res, next) => {
+  try {
+    const conversationId = req.params.id;
+    if (!await isMember(conversationId, uid(req))) return res.sendStatus(404);
+    const ids = Array.isArray(req.body?.messageIds)
+      ? [...new Set(req.body.messageIds.filter((id) => typeof id === 'string'))].slice(0, 100)
+      : [];
+    if (!ids.length) return res.json({ ok: true, updated: 0 });
+    const result = await pool.query(
+      `UPDATE message_receipts mr SET delivered_at=COALESCE(mr.delivered_at,NOW())
+       FROM messages m WHERE mr.message_id=m.id AND m.id=ANY($1::uuid[])
+         AND m.conversation_id=$2 AND mr.user_id=$3 AND m.sender_id<>$3
+       RETURNING m.id AS message_id,m.sender_id,mr.delivered_at`,
+      [ids, conversationId, uid(req)]);
+    for (const row of result.rows) {
+      req.app.get('io')?.to(`user:${row.sender_id}`).emit('message:delivered', {
+        conversationId, id: row.message_id, messageId: row.message_id, deliveredAt: row.delivered_at,
+      });
+    }
+    return res.json({ ok: true, updated: result.rowCount, messageIds: result.rows.map((row) => row.message_id) });
+  } catch (error) { return next(error); }
+});
+
+router.patch('/:id/messages/:messageId', async (req, res, next) => {
+  try {
+    const text = String(req.body?.text ?? req.body?.body ?? '').trim();
+    if (!text || text.length > 10000) return res.status(400).json({ error: 'INVALID_MESSAGE_TEXT' });
+    const result = await pool.query(
+      `UPDATE messages SET body=$3,edited_at=NOW() WHERE id=$1 AND conversation_id=$2 AND sender_id=$4 AND deleted_at IS NULL AND message_type='text' RETURNING id,conversation_id,sender_id,body,edited_at`,
+      [req.params.messageId, req.params.id, text, uid(req)]);
+    if (!result.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
+    const row = result.rows[0];
+    const payload = { id: row.id, conversationId: row.conversation_id, text: row.body, editedAt: row.edited_at };
+    emitToConversation(req, req.params.id, 'message:updated', payload);
+    return res.json({ message: payload, data: payload });
+  } catch (error) { return next(error); }
+});
+
+router.delete('/:id/messages/:messageId', async (req, res, next) => {
+  try {
+    const conversationId = req.params.id;
+    if (!await isMember(conversationId, uid(req))) return res.sendStatus(404);
+    const forEveryone = String(req.query.forEveryone || '').toLowerCase() === 'true';
+    if (forEveryone) {
+      const result = await pool.query(
+        `UPDATE messages SET deleted_at=NOW(),body='',media_key=NULL,media_keys='{}'::text[]
+         WHERE id=$1 AND conversation_id=$2 AND sender_id=$3 AND deleted_at IS NULL RETURNING id`,
+        [req.params.messageId, conversationId, uid(req)]);
+      if (!result.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
+      const payload = { id: req.params.messageId, conversationId, forEveryone: true };
+      emitToConversation(req, conversationId, 'message:deleted', payload);
+      return res.json({ ok: true, ...payload });
+    }
+    const result = await pool.query(
+      `INSERT INTO message_hidden_for(message_id,user_id) SELECT id,$3 FROM messages WHERE id=$1 AND conversation_id=$2
+       ON CONFLICT(message_id,user_id) DO NOTHING RETURNING message_id`,
+      [req.params.messageId, conversationId, uid(req)]);
+    if (!result.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
+    return res.json({ ok: true, id: req.params.messageId, forEveryone: false });
+  } catch (error) { return next(error); }
 });
 
 router.post('/:id/read', async (req, res, next) => {
@@ -296,10 +384,9 @@ router.post('/:id/read', async (req, res, next) => {
        ON CONFLICT(message_id,user_id)
        DO UPDATE SET delivered_at=COALESCE(message_receipts.delivered_at,NOW()),read_at=NOW()
        RETURNING message_id`, [conversationId, uid(req)]);
-    emitToConversation(req, conversationId, 'messages:read', {
-      conversationId, userId: uid(req), messageIds: result.rows.map((row) => row.message_id),
-      readAt: new Date().toISOString(),
-    });
+    const readPayload = { conversationId, userId: uid(req), messageIds: result.rows.map((row) => row.message_id), readAt: new Date().toISOString() };
+    emitToConversation(req, conversationId, 'messages:read', readPayload);
+    emitToConversation(req, conversationId, 'message:read', readPayload);
     return res.json({ ok: true, updated: result.rowCount });
   } catch (error) { return next(error); }
 });
