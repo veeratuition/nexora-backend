@@ -49,6 +49,11 @@ router.get('/conversations', async (req, res, next) => {
   try {
     const result = await pool.query(
       `SELECT c.id,c.kind,c.title,c.updated_at,
+        ARRAY(SELECT cm2.user_id::text FROM conversation_members cm2
+          WHERE cm2.conversation_id=c.id ORDER BY cm2.joined_at) AS participant_ids,
+        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key)
+          FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
+          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$1 LIMIT 1) AS peer,
         (SELECT cm2.user_id FROM conversation_members cm2
          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$1 LIMIT 1) AS peer_id,
         (SELECT json_build_object('id',m.id,'sender_id',m.sender_id,'body',m.body,
@@ -170,13 +175,18 @@ router.get('/conversations/:id', async (req, res, next) => {
   try {
     const result = await pool.query(
       `SELECT c.id,c.kind,c.title,c.updated_at,
+        ARRAY(SELECT cm2.user_id::text FROM conversation_members cm2
+          WHERE cm2.conversation_id=c.id ORDER BY cm2.joined_at) AS participant_ids,
         COALESCE((SELECT json_agg(json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key))
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
-          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2),'[]'::json) AS participants
+          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2),'[]'::json) AS participants,
+        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key)
+          FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
+          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2 LIMIT 1) AS peer
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
        WHERE c.id=$1 AND cm.user_id=$2`, [req.params.id, uid(req)]);
     if (!result.rowCount) return res.sendStatus(404);
-    return res.json({ conversation: result.rows[0] });
+    return res.json({ conversation: { ...result.rows[0], current_user_id: uid(req) } });
   } catch (error) { return next(error); }
 });
 
@@ -325,9 +335,14 @@ router.post('/calls', async (req, res, next) => {
        VALUES($1,$2,$3,$4) RETURNING *`, [uid(req), calleeId, callType, conversationId || null]);
     const caller = await pool.query('SELECT username,display_name FROM users WHERE id=$1', [uid(req)]);
     const incoming = {
-      callId: result.rows[0].id, fromUserId: uid(req),
+      callId: result.rows[0].id,
+      callerId: uid(req),
+      fromUserId: uid(req),
+      conversationId: conversationId || null,
       callerName: caller.rows[0]?.display_name || caller.rows[0]?.username || 'NEXORA user',
-      callType, createdAt: result.rows[0].started_at,
+      media: callType,
+      callType,
+      createdAt: result.rows[0].started_at,
     };
     req.app.get('io')?.to(`user:${calleeId}`).emit('call:incoming', incoming);
     const devices = await pool.query('SELECT token FROM push_devices WHERE user_id=$1', [calleeId]);
@@ -342,7 +357,14 @@ router.post('/calls', async (req, res, next) => {
 router.get('/calls/history', async (req, res, next) => {
   try {
     const result = await pool.query(
-      `SELECT c.*,a.username caller_username,b.username callee_username
+      `SELECT c.id,c.conversation_id AS "conversationId",
+        c.call_type AS media,c.status,c.started_at AS "createdAt",
+        c.answered_at AS "answeredAt",c.ended_at AS "endedAt",
+        (c.callee_id=$1) AS incoming,
+        json_build_object('id',CASE WHEN c.caller_id=$1 THEN b.id ELSE a.id END,
+          'username',CASE WHEN c.caller_id=$1 THEN b.username ELSE a.username END,
+          'displayName',CASE WHEN c.caller_id=$1 THEN b.display_name ELSE a.display_name END,
+          'photoUrl',CASE WHEN c.caller_id=$1 THEN b.avatar_key ELSE a.avatar_key END) AS peer
        FROM call_sessions c JOIN users a ON a.id=c.caller_id JOIN users b ON b.id=c.callee_id
        WHERE c.caller_id=$1 OR c.callee_id=$1 ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
     return res.json({ calls: result.rows });
@@ -394,9 +416,13 @@ router.patch('/calls/:id', async (req, res, next) => {
     if (!result.rowCount) return res.sendStatus(404);
     const call = result.rows[0];
     const other = call.caller_id === uid(req) ? call.callee_id : call.caller_id;
-    req.app.get('io')?.to(`user:${other}`).emit('call:status', {
-      callId: call.id, status: call.status, byUserId: uid(req),
-    });
+    const io = req.app.get('io');
+    const statusEvent = { callId: call.id, status: call.status, byUserId: uid(req) };
+    io?.to(`user:${other}`).emit('call:status', statusEvent);
+    if (['declined', 'ended', 'missed'].includes(call.status)) {
+      io?.to(`user:${call.caller_id}`).emit('call:ended', statusEvent);
+      io?.to(`user:${call.callee_id}`).emit('call:ended', statusEvent);
+    }
     return res.json({ call });
   } catch (error) { return next(error); }
 });

@@ -194,13 +194,19 @@ io.on("connection", (socket) => {
     if (typeof toUserId !== "string" || typeof callId !== "string" || !signal || !["offer", "answer", "ice", "hangup"].includes(kind)) return;
     try {
       const allowed = await pool.query(
-        `SELECT 1 FROM call_sessions WHERE id=$1 AND status IN ('ringing','accepted') AND
+        `SELECT conversation_id FROM call_sessions WHERE id=$1 AND status IN ('ringing','accepted') AND
          ((caller_id=$2 AND callee_id=$3) OR (caller_id=$3 AND callee_id=$2))`,
         [callId, socket.data.userId, toUserId]
       );
       if (!allowed.rowCount) return;
-      io.to(`user:${toUserId}`).emit("call:signal", { fromUserId: socket.data.userId, callId, signal, kind });
-      if (kind === "offer") io.to(`user:${toUserId}`).emit("call:incoming", { fromUserId: socket.data.userId, callId, callType: "audio-video-negotiated" });
+      io.to(`user:${toUserId}`).emit("call:signal", {
+        fromUserId: socket.data.userId,
+        callerId: socket.data.userId,
+        conversationId: allowed.rows[0].conversation_id,
+        callId,
+        signal,
+        kind,
+      });
     } catch (error) { console.error("Call signalling authorization failed:", error.message); }
   });
   socket.emit("system:connected", {
