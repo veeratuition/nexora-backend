@@ -45,7 +45,7 @@ router.get('/reels', async (req, res, next) => {
     const result = await pool.query(
       `SELECT r.id, r.caption, r.media_key, r.thumbnail_key, r.created_at,
               r.processing_status, u.id AS author_id, u.username,
-              u.display_name, u.avatar_key,
+              u.display_name, u.avatar_key
        FROM reels r
        JOIN users u ON u.id = r.author_id
        WHERE r.deleted_at IS NULL
