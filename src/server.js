@@ -1,12 +1,18 @@
-﻿import "dotenv/config";
+import "dotenv/config";
 import http from "node:http";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
+import jwt from "jsonwebtoken";
 import { Server } from "socket.io";
 import authRoutes from "./routes/auth.routes.js";
-import { checkDatabase, runMigrations } from "./config/db.js";
+import profileRoutes from "./modules/social/profile.routes.js";
+import postRoutes from "./modules/social/post.routes.js";
+import storyRoutes from "./modules/social/story.routes.js";
+import messagingRoutes from "./modules/messaging/routes.js";
+import mediaRoutes from "./modules/media/routes.js";
+import { checkDatabase, migrateDatabase, pool } from "./config/db.js";
 
 const required = ["DATABASE_URL", "JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"];
 
@@ -26,8 +32,10 @@ if (
 }
 
 const app = express();
+
+// Render reverse proxy configuration.
+// Trust only the immediate proxy instead of trusting arbitrary forwarded headers.
 app.set("trust proxy", 1);
-app.disable("x-powered-by");
 
 const server = http.createServer(app);
 
@@ -35,6 +43,8 @@ const allowedOrigins = (process.env.CORS_ORIGIN || "")
   .split(",")
   .map((v) => v.trim())
   .filter(Boolean);
+
+app.disable("x-powered-by");
 
 app.use(helmet());
 
@@ -51,7 +61,19 @@ const authLimiter = rateLimit({
   legacyHeaders: false
 });
 
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+  standardHeaders: "draft-7",
+  legacyHeaders: false
+});
+
 app.use("/api/auth", authLimiter, authRoutes);
+app.use("/api/profiles", apiLimiter, profileRoutes);
+app.use("/api/posts", apiLimiter, postRoutes);
+app.use("/api/stories", apiLimiter, storyRoutes);
+app.use("/api/messaging", apiLimiter, messagingRoutes);
+app.use("/api/media", apiLimiter, mediaRoutes);
 
 app.get("/health", async (_req, res) => {
   try {
@@ -88,7 +110,43 @@ const io = new Server(server, {
   transports: ["websocket", "polling"]
 });
 
+app.set('io', io);
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (typeof token !== "string") return next(new Error("AUTH_REQUIRED"));
+  try {
+    const user = jwt.verify(token, process.env.JWT_ACCESS_SECRET, {
+      issuer: "nexora-api",
+      audience: "nexora-app"
+    });
+    socket.data.userId = user.sub;
+    return next();
+  } catch {
+    return next(new Error("INVALID_OR_EXPIRED_TOKEN"));
+  }
+});
+
 io.on("connection", (socket) => {
+  socket.join(`user:${socket.data.userId}`);
+  socket.on("conversation:join", async ({ conversationId } = {}) => {
+    if (typeof conversationId !== "string") return;
+    const member = await pool.query("SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversationId, socket.data.userId]);
+    if (member.rowCount) socket.join(`conversation:${conversationId}`);
+  });
+  socket.on("call:signal", async ({ toUserId, callId, signal, kind } = {}) => {
+    if (typeof toUserId !== "string" || typeof callId !== "string" || !signal || !["offer", "answer", "ice", "hangup"].includes(kind)) return;
+    try {
+      const allowed = await pool.query(
+        `SELECT 1 FROM call_sessions WHERE id=$1 AND
+         ((caller_id=$2 AND callee_id=$3) OR (caller_id=$3 AND callee_id=$2))`,
+        [callId, socket.data.userId, toUserId]
+      );
+      if (!allowed.rowCount) return;
+      io.to(`user:${toUserId}`).emit("call:signal", { fromUserId: socket.data.userId, callId, signal, kind });
+      if (kind === "offer") io.to(`user:${toUserId}`).emit("call:incoming", { fromUserId: socket.data.userId, callId, callType: "audio-video-negotiated" });
+    } catch (error) { console.error("Call signalling authorization failed:", error.message); }
+  });
   socket.emit("system:connected", {
     connected: true
   });
@@ -96,22 +154,29 @@ io.on("connection", (socket) => {
 
 const port = Number(process.env.PORT || 3000);
 
-async function startServer() {
-  try {
-    console.log("Running database migrations...");
-
-    await runMigrations();
-    await checkDatabase();
-
-    console.log("Database connected and migrations verified.");
-
-    server.listen(port, () => {
-      console.log(`NEXORA API listening on ${port}`);
-    });
-  } catch (error) {
-    console.error("NEXORA startup failed:", error);
-    process.exit(1);
-  }
+// Apply and verify the PostgreSQL schema before accepting API requests.
+try {
+  await migrateDatabase();
+  await checkDatabase();
+  server.listen(port, () => {
+    console.log(`NEXORA API listening on ${port}`);
+  });
+} catch (error) {
+  console.error("NEXORA startup failed: database migration/verification error:", error);
+  await pool.end();
+  process.exit(1);
 }
 
-startServer();
+let stopping = false;
+async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`NEXORA API received ${signal}; shutting down`);
+  io.close(async () => {
+    await pool.end();
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

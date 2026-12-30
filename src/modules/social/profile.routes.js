@@ -1,0 +1,40 @@
+import { Router } from "express";
+import { pool } from "../../config/db.js";
+import { requireAuth } from "../../middleware/auth.js";
+import {
+  blockUser,
+  decideFollowRequest,
+  followUser,
+  getProfile,
+  listFollowRequests,
+  searchUsers,
+  unblockUser,
+  unfollowUser,
+  updateProfile
+} from "./profile.controller.js";
+
+const router = Router();
+router.use(requireAuth);
+router.get("/search", searchUsers);
+router.get("/me/follow-requests", listFollowRequests);
+router.patch("/me/follow-requests/:username", decideFollowRequest);
+router.patch("/me", updateProfile);
+router.put("/:username/follow", followUser);
+router.delete("/:username/follow", unfollowUser);
+router.post("/:username/block", blockUser);
+router.delete("/:username/block", unblockUser);
+router.get("/:username/posts", async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT p.id,p.caption,p.created_at,u.username,
+        COALESCE((SELECT json_agg(json_build_object('key',pm.storage_key,'type',pm.media_type,'mimeType',pm.mime_type) ORDER BY pm.created_at) FROM post_media pm WHERE pm.post_id=p.id),'[]'::json) AS media
+       FROM posts p JOIN users u ON u.id=p.author_id
+       WHERE u.username=$2 AND p.deleted_at IS NULL
+         AND (p.author_id=$1 OR p.visibility='public' OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=p.author_id))
+       ORDER BY p.created_at DESC LIMIT 100`, [req.user.sub, req.params.username.toLowerCase()]);
+    return res.json({ posts: result.rows });
+  } catch (error) { return next(error); }
+});
+router.get("/:username", getProfile);
+
+export default router;

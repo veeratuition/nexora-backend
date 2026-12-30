@@ -1,18 +1,8 @@
 import bcrypt from "bcrypt";
-import { z } from "zod";
 import { pool } from "../config/db.js";
 import { createAccessToken, createRefreshToken, hashToken } from "../utils/tokens.js";
-
-const phoneSchema = z.string().trim().regex(/^\+[1-9]\d{7,14}$/, "Use international format, e.g. +919876543210");
-const passwordSchema = z.string().min(10).max(72);
-
-const registerSchema = z.object({
-  phone: phoneSchema,
-  password: passwordSchema,
-  displayName: z.string().trim().min(2).max(60)
-});
-
-const loginSchema = z.object({ phone: phoneSchema, password: z.string().min(1).max(72) });
+import { loginSchema, registerSchema } from "../modules/auth/schemas.js";
+import { z } from "zod";
 
 function refreshExpiry() {
   const days = Number(process.env.REFRESH_TOKEN_DAYS || 30);
@@ -27,10 +17,10 @@ export async function register(req, res, next) {
     try {
       await client.query("BEGIN");
       const created = await client.query(
-        `INSERT INTO users (phone, password_hash, display_name)
-         VALUES ($1, $2, $3)
-         RETURNING id, phone, display_name, created_at`,
-        [input.phone, passwordHash, input.displayName]
+        `INSERT INTO users (phone, username, password_hash, display_name)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, phone, username, display_name, created_at`,
+        [input.phone, input.username, passwordHash, input.displayName]
       );
       const user = created.rows[0];
       const refreshToken = createRefreshToken();
@@ -47,7 +37,12 @@ export async function register(req, res, next) {
       });
     } catch (error) {
       await client.query("ROLLBACK");
-      if (error.code === "23505") return res.status(409).json({ error: "PHONE_ALREADY_REGISTERED" });
+      if (error.code === "23505" && error.constraint?.includes("phone")) {
+        return res.status(409).json({ error: "PHONE_ALREADY_REGISTERED" });
+      }
+      if (error.code === "23505" && error.constraint?.includes("username")) {
+        return res.status(409).json({ error: "USERNAME_ALREADY_TAKEN" });
+      }
       throw error;
     } finally {
       client.release();
@@ -62,7 +57,7 @@ export async function login(req, res, next) {
   try {
     const input = loginSchema.parse(req.body);
     const result = await pool.query(
-      `SELECT id, phone, display_name, password_hash FROM users WHERE phone = $1`,
+      `SELECT id, phone, username, display_name, password_hash FROM users WHERE phone = $1`,
       [input.phone]
     );
     const user = result.rows[0];
@@ -76,7 +71,7 @@ export async function login(req, res, next) {
       [user.id, hashToken(refreshToken), refreshExpiry()]
     );
     return res.json({
-      user: { id: user.id, phone: user.phone, display_name: user.display_name },
+      user: { id: user.id, phone: user.phone, username: user.username, display_name: user.display_name },
       accessToken: createAccessToken(user),
       refreshToken
     });
@@ -94,7 +89,7 @@ export async function refresh(req, res, next) {
     try {
       await client.query("BEGIN");
       const found = await client.query(
-        `SELECT s.id AS session_id, u.id, u.phone, u.display_name
+        `SELECT s.id AS session_id, u.id, u.phone, u.username, u.display_name
          FROM refresh_sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > NOW()
          FOR UPDATE`,
@@ -114,7 +109,7 @@ export async function refresh(req, res, next) {
       );
       await client.query("COMMIT");
       return res.json({
-        user: { id: user.id, phone: user.phone, display_name: user.display_name },
+        user: { id: user.id, phone: user.phone, username: user.username, display_name: user.display_name },
         accessToken: createAccessToken(user),
         refreshToken: newRefresh
       });
@@ -148,7 +143,7 @@ export async function logout(req, res, next) {
 export async function me(req, res, next) {
   try {
     const result = await pool.query(
-      `SELECT id, phone, display_name, avatar_key, bio, created_at
+      `SELECT id, phone, username, display_name, avatar_key, bio, created_at
        FROM users WHERE id = $1`,
       [req.user.sub]
     );

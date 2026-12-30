@@ -1,35 +1,7 @@
-# NEXORA Backend — Foundation v1
+# NEXORA backend
 
-This is the first backend foundation: PostgreSQL connectivity, phone-number + password registration/login (no OTP), JWT access tokens, rotating refresh tokens, logout, health check, and a Socket.IO connection placeholder.
+Node.js 20+, Express, PostgreSQL, bcrypt, JWT, and Socket.IO. The API implements account registration, login, access-token authentication, refresh-token rotation, logout, profiles, privacy-aware follows, blocks, cursor-paginated text posts, likes, comments/replies, saved posts, user search, report intake, and expiring text stories. Socket.IO authenticates access tokens and joins a per-user room; messaging, calls, and presence events are not implemented.
 
-## Requirements
-- Node.js 20+
-- PostgreSQL 14+
-- npm
+See the repository root for [setup](../SETUP.md), [API documentation](../API_DOCUMENTATION.md), [migration details](../DATABASE_MIGRATIONS.md), [deployment steps](../DEPLOYMENT.md), and the [test report](../TEST_REPORT.md).
 
-## Local setup
-1. Copy `.env.example` to `.env`.
-2. Set `DATABASE_URL` and two independent random JWT secrets (32+ characters each).
-3. Create the PostgreSQL database named `nexora`.
-4. Run `npm install`.
-5. Run `npm run dev` (the backend applies and verifies the idempotent initial schema before listening).
-
-## Endpoints
-- `GET /health`
-- `POST /api/auth/register` body: `{ "phone": "+919876543210", "password": "a-long-password", "displayName": "Your Name" }`
-- `POST /api/auth/login` body: `{ "phone": "+919876543210", "password": "a-long-password" }`
-- `POST /api/auth/refresh` body: `{ "refreshToken": "..." }`
-- `POST /api/auth/logout` with Bearer access token and body `{ "refreshToken": "..." }`
-- `GET /api/auth/me` with Bearer access token
-
-## Important security notes
-- Phone number + password is not phone ownership verification. Someone may register another person's number. Before public launch, add a safe account recovery and phone verification flow.
-- Do not commit `.env` or secrets.
-- Use HTTPS in production.
-- Configure CORS to the exact production app/web origins.
-- Add authenticated Socket.IO middleware before implementing messaging.
-- This is a foundation, not a complete social network or production-certified release.
-
-
-## Render database migration
-The service applies `migrations/001_initial.sql` automatically at startup, before opening its HTTP port. The migration uses `IF NOT EXISTS` and is safe to run again; this also repairs a database where the migration tracking record exists but the auth tables are missing. Check Render logs for `Database schema verified: users, refresh_sessions`. If startup fails, inspect the database permission/connection error in the logs.
+The backend applies only migrations missing from `schema_migrations`, each in a transaction under a PostgreSQL advisory lock. Text posts are the only implemented post type; do not attach unverified media keys. Never put `.env` or real credentials in source control.
