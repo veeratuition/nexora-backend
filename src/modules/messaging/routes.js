@@ -81,7 +81,7 @@ router.get('/conversations', async (req, res, next) => {
       `SELECT c.id,c.kind,c.title,c.updated_at,
         ARRAY(SELECT cm2.user_id::text FROM conversation_members cm2
           WHERE cm2.conversation_id=c.id ORDER BY cm2.joined_at) AS participant_ids,
-        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key)
+        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key)
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
           WHERE cm2.conversation_id=c.id AND cm2.user_id<>$1 LIMIT 1) AS peer,
         (SELECT cm2.user_id FROM conversation_members cm2
@@ -97,7 +97,11 @@ router.get('/conversations', async (req, res, next) => {
        WHERE cm.user_id=$1 ORDER BY c.updated_at DESC LIMIT 100`,
       [uid(req)],
     );
-    return res.json({ conversations: result.rows });
+    const conversations = result.rows.map((row) => ({
+      ...row,
+      peer: row.peer ? { ...row.peer, photoUrl: publicMediaUrl(row.peer.photoUrl) } : row.peer,
+    }));
+    return res.json({ conversations });
   } catch (error) { return next(error); }
 });
 
@@ -207,16 +211,21 @@ router.get('/conversations/:id', async (req, res, next) => {
       `SELECT c.id,c.kind,c.title,c.updated_at,
         ARRAY(SELECT cm2.user_id::text FROM conversation_members cm2
           WHERE cm2.conversation_id=c.id ORDER BY cm2.joined_at) AS participant_ids,
-        COALESCE((SELECT json_agg(json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key))
+        COALESCE((SELECT json_agg(json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key))
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
           WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2),'[]'::json) AS participants,
-        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key)
+        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key)
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
           WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2 LIMIT 1) AS peer
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
        WHERE c.id=$1 AND cm.user_id=$2`, [req.params.id, uid(req)]);
     if (!result.rowCount) return res.sendStatus(404);
-    return res.json({ conversation: { ...result.rows[0], current_user_id: uid(req) } });
+    const row = result.rows[0];
+    const peer = row.peer ? { ...row.peer, photoUrl: publicMediaUrl(row.peer.photoUrl) } : row.peer;
+    const participants = (row.participants || []).map((item) => ({
+      ...item, photoUrl: publicMediaUrl(item.photoUrl),
+    }));
+    return res.json({ conversation: { ...row, peer, participants, current_user_id: uid(req) } });
   } catch (error) { return next(error); }
 });
 
@@ -299,9 +308,11 @@ router.post('/:id/messages', async (req, res, next) => {
        FROM messages m JOIN users u ON u.id=m.sender_id LEFT JOIN messages reply ON reply.id=m.reply_to WHERE m.id=$1`, [messageRow.id]);
     const message = serializeMessage(full.rows[0] || messageRow);
     const payload = { message, ...message, conversationId, senderId: uid(req) };
-    emitToConversation(req, conversationId, 'message:new', payload);
-    emitToConversation(req, conversationId, 'message:created', payload);
-    for (const recipient of recipients.rows) req.app.get('io')?.to(`user:${recipient.user_id}`).emit('conversation:updated', { conversationId, message });
+    if (created) {
+      emitToConversation(req, conversationId, 'message:new', payload);
+      emitToConversation(req, conversationId, 'message:created', payload);
+      for (const recipient of recipients.rows) req.app.get('io')?.to(`user:${recipient.user_id}`).emit('conversation:updated', { conversationId, message });
+    }
     return res.status(created ? 201 : 200).json({ message, data: message, deduplicated: !created });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch {}
@@ -350,24 +361,38 @@ router.patch('/:id/messages/:messageId', async (req, res, next) => {
 router.delete('/:id/messages/:messageId', async (req, res, next) => {
   try {
     const conversationId = req.params.id;
-    if (!await isMember(conversationId, uid(req))) return res.sendStatus(404);
-    const forEveryone = String(req.query.forEveryone || '').toLowerCase() === 'true';
+    const messageId = req.params.messageId;
+    const userId = uid(req);
+    if (!await isMember(conversationId, userId)) return res.sendStatus(404);
+    const rawFlag = req.query.forEveryone ?? req.body?.forEveryone;
+    const forEveryone = String(rawFlag ?? '').toLowerCase() === 'true';
+    const existing = await pool.query(
+      'SELECT id,sender_id,deleted_at FROM messages WHERE id=$1 AND conversation_id=$2',
+      [messageId, conversationId],
+    );
+    if (!existing.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
+    const row = existing.rows[0];
     if (forEveryone) {
-      const result = await pool.query(
-        `UPDATE messages SET deleted_at=NOW(),body='',media_key=NULL,media_keys='{}'::text[]
-         WHERE id=$1 AND conversation_id=$2 AND sender_id=$3 AND deleted_at IS NULL RETURNING id`,
-        [req.params.messageId, conversationId, uid(req)]);
-      if (!result.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
-      const payload = { id: req.params.messageId, conversationId, forEveryone: true };
-      emitToConversation(req, conversationId, 'message:deleted', payload);
-      return res.json({ ok: true, ...payload });
+      if (row.sender_id !== userId) return res.status(403).json({ error: 'ONLY_SENDER_CAN_DELETE_FOR_EVERYONE' });
+      if (!row.deleted_at) {
+        await pool.query(
+          `UPDATE messages SET deleted_at=NOW(),body='',media_key=NULL,media_keys='{}'::text[]
+           WHERE id=$1 AND conversation_id=$2 AND sender_id=$3 AND deleted_at IS NULL`,
+          [messageId, conversationId, userId],
+        );
+        const payload = { id: messageId, conversationId, forEveryone: true };
+        emitToConversation(req, conversationId, 'message:deleted', payload);
+      }
+      return res.json({ ok: true, id: messageId, conversationId, forEveryone: true, alreadyDeleted: Boolean(row.deleted_at) });
     }
-    const result = await pool.query(
-      `INSERT INTO message_hidden_for(message_id,user_id) SELECT id,$3 FROM messages WHERE id=$1 AND conversation_id=$2
-       ON CONFLICT(message_id,user_id) DO NOTHING RETURNING message_id`,
-      [req.params.messageId, conversationId, uid(req)]);
-    if (!result.rowCount) return res.status(404).json({ error: 'MESSAGE_NOT_FOUND' });
-    return res.json({ ok: true, id: req.params.messageId, forEveryone: false });
+    await pool.query(
+      `INSERT INTO message_hidden_for(message_id,user_id) VALUES($1,$2)
+       ON CONFLICT(message_id,user_id) DO UPDATE SET hidden_at=EXCLUDED.hidden_at`,
+      [messageId, userId],
+    );
+    const hiddenPayload = { id: messageId, conversationId, userId, forEveryone: false };
+    req.app.get('io')?.to(`user:${userId}`).emit('message:hidden', hiddenPayload);
+    return res.json({ ok: true, ...hiddenPayload });
   } catch (error) { return next(error); }
 });
 
@@ -454,7 +479,11 @@ router.get('/calls/history', async (req, res, next) => {
           'photoUrl',CASE WHEN c.caller_id=$1 THEN b.avatar_key ELSE a.avatar_key END) AS peer
        FROM call_sessions c JOIN users a ON a.id=c.caller_id JOIN users b ON b.id=c.callee_id
        WHERE c.caller_id=$1 OR c.callee_id=$1 ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
-    return res.json({ calls: result.rows });
+    const calls = result.rows.map((row) => ({
+      ...row,
+      peer: row.peer ? { ...row.peer, photoUrl: publicMediaUrl(row.peer.photoUrl) } : row.peer,
+    }));
+    return res.json({ calls });
   } catch (error) { return next(error); }
 });
 

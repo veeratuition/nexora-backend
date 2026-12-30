@@ -34,9 +34,13 @@ export async function getProfile(req, res, next) {
 
     const row = result.rows[0];
     const publicBase = (process.env.MEDIA_PUBLIC_BASE_URL || "").replace(/\/$/, "");
-    const mediaUrl = (key) => key && publicBase
-      ? `${publicBase}/${String(key).split("/").map(encodeURIComponent).join("/")}`
-      : null;
+    const mediaUrl = (key) => {
+      if (!key) return null;
+      if (/^https?:\/\//i.test(String(key))) return String(key);
+      return publicBase
+        ? `${publicBase}/${String(key).split("/").map(encodeURIComponent).join("/")}`
+        : null;
+    };
     const profile = {
       ...row,
       displayName: row.display_name,
