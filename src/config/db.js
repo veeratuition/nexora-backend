@@ -71,6 +71,7 @@ export async function migrateDatabase() {
         to_regclass('public.messages') AS messages_table,
         to_regclass('public.call_sessions') AS call_sessions_table,
         to_regclass('public.push_devices') AS push_devices_table,
+        to_regclass('public.notifications') AS notifications_table,
         EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'username'
@@ -79,11 +80,11 @@ export async function migrateDatabase() {
     const tables = verification.rows[0];
     if (!tables.users_table || !tables.refresh_sessions_table || !tables.posts_table ||
         !tables.follows_table || !tables.stories_table || !tables.conversations_table ||
-        !tables.messages_table || !tables.call_sessions_table || !tables.push_devices_table || !tables.username_column) {
+        !tables.messages_table || !tables.call_sessions_table || !tables.push_devices_table || !tables.notifications_table || !tables.username_column) {
       throw new Error("Database migration verification failed: required auth schema is missing");
     }
 
-    console.log("Database schema verified: auth, social, messaging and call records");
+    console.log("Database schema verified: auth, social, messaging, notifications and call records");
   } catch (error) {
     throw error;
   } finally {

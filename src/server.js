@@ -12,6 +12,10 @@ import postRoutes from "./modules/social/post.routes.js";
 import storyRoutes from "./modules/social/story.routes.js";
 import messagingRoutes from "./modules/messaging/routes.js";
 import mediaRoutes from "./modules/media/routes.js";
+import notificationRoutes from "./modules/notifications/routes.js";
+import groupRoutes from "./modules/messaging/group.routes.js";
+import privacyRoutes from "./modules/privacy/routes.js";
+import contactsRoutes from "./modules/contacts/routes.js";
 import { checkDatabase, migrateDatabase, pool } from "./config/db.js";
 
 const required = ["DATABASE_URL", "JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"];
@@ -74,6 +78,10 @@ app.use("/api/posts", apiLimiter, postRoutes);
 app.use("/api/stories", apiLimiter, storyRoutes);
 app.use("/api/messaging", apiLimiter, messagingRoutes);
 app.use("/api/media", apiLimiter, mediaRoutes);
+app.use("/api/notifications", apiLimiter, notificationRoutes);
+app.use("/api/groups", apiLimiter, groupRoutes);
+app.use("/api/privacy", apiLimiter, privacyRoutes);
+app.use("/api/contacts", apiLimiter, contactsRoutes);
 
 app.get("/health", async (_req, res) => {
   try {
@@ -130,15 +138,63 @@ io.use((socket, next) => {
 io.on("connection", (socket) => {
   socket.join(`user:${socket.data.userId}`);
   socket.on("conversation:join", async ({ conversationId } = {}) => {
+    if (typeof conversationId !== "string" || conversationId.length > 100) return;
+    try {
+      const member = await pool.query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2",
+        [conversationId, socket.data.userId],
+      );
+      if (member.rowCount) socket.join(`conversation:${conversationId}`);
+    } catch (error) {
+      console.error("Conversation room authorization failed:", error.message);
+    }
+  });
+  socket.on("conversation:leave", ({ conversationId } = {}) => {
+    if (typeof conversationId === "string") socket.leave(`conversation:${conversationId}`);
+  });
+  socket.on("typing:start", async ({ conversationId } = {}) => {
     if (typeof conversationId !== "string") return;
-    const member = await pool.query("SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2", [conversationId, socket.data.userId]);
-    if (member.rowCount) socket.join(`conversation:${conversationId}`);
+    try {
+      const member = await pool.query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2",
+        [conversationId, socket.data.userId],
+      );
+      if (member.rowCount) socket.to(`conversation:${conversationId}`).emit("typing:update", {
+        conversationId, userId: socket.data.userId, typing: true,
+      });
+    } catch (error) { console.error("Typing authorization failed:", error.message); }
+  });
+  socket.on("typing:stop", async ({ conversationId } = {}) => {
+    if (typeof conversationId !== "string") return;
+    try {
+      const member = await pool.query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id=$1 AND user_id=$2",
+        [conversationId, socket.data.userId],
+      );
+      if (member.rowCount) socket.to(`conversation:${conversationId}`).emit("typing:update", {
+        conversationId, userId: socket.data.userId, typing: false,
+      });
+    } catch (error) { console.error("Typing authorization failed:", error.message); }
+  });
+  socket.on("message:delivered", async ({ conversationId, messageId } = {}) => {
+    if (typeof conversationId !== "string" || typeof messageId !== "string") return;
+    try {
+      const result = await pool.query(
+        `UPDATE message_receipts mr SET delivered_at=COALESCE(mr.delivered_at,NOW())
+         FROM messages m WHERE mr.message_id=m.id AND m.id=$1 AND m.conversation_id=$2
+           AND mr.user_id=$3 AND m.sender_id<>$3 RETURNING m.sender_id`,
+        [messageId, conversationId, socket.data.userId],
+      );
+      if (result.rowCount) io.to(`user:${result.rows[0].sender_id}`).emit("message:receipt", {
+        conversationId, messageId, userId: socket.data.userId, status: "delivered",
+      });
+    } catch (error) { console.error("Delivery receipt update failed:", error.message); }
   });
   socket.on("call:signal", async ({ toUserId, callId, signal, kind } = {}) => {
     if (typeof toUserId !== "string" || typeof callId !== "string" || !signal || !["offer", "answer", "ice", "hangup"].includes(kind)) return;
     try {
       const allowed = await pool.query(
-        `SELECT 1 FROM call_sessions WHERE id=$1 AND
+        `SELECT 1 FROM call_sessions WHERE id=$1 AND status IN ('ringing','accepted') AND
          ((caller_id=$2 AND callee_id=$3) OR (caller_id=$3 AND callee_id=$2))`,
         [callId, socket.data.userId, toUserId]
       );

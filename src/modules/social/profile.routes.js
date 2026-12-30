@@ -19,6 +19,23 @@ router.get("/search", searchUsers);
 router.get("/me/follow-requests", listFollowRequests);
 router.patch("/me/follow-requests/:username", decideFollowRequest);
 router.patch("/me", updateProfile);
+// Self-profile endpoint: does not depend on a username cached by the client.
+router.get("/me", async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.avatar_key, u.cover_key,
+              u.bio, u.website, u.is_private, u.created_at,
+              (SELECT COUNT(*)::int FROM follows f WHERE f.following_id=u.id) AS followers_count,
+              (SELECT COUNT(*)::int FROM follows f WHERE f.follower_id=u.id) AS following_count,
+              (SELECT COUNT(*)::int FROM posts p WHERE p.author_id=u.id AND p.deleted_at IS NULL) AS posts_count,
+              FALSE AS is_following, NULL::text AS follow_request_status
+       FROM users u WHERE u.id=$1`,
+      [req.user.sub]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "PROFILE_NOT_FOUND" });
+    return res.json({ profile: result.rows[0] });
+  } catch (error) { return next(error); }
+});
 router.put("/:username/follow", followUser);
 router.delete("/:username/follow", unfollowUser);
 router.post("/:username/block", blockUser);
