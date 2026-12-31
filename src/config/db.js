@@ -19,9 +19,13 @@ export const pool = new Pool({
         ...(sslCa ? { ca: sslCa } : {})
       }
     : false,
-  max: 10,
+  max: Math.max(5, Math.min(30, Number(process.env.PG_POOL_MAX || 15))),
+  min: Math.max(0, Math.min(5, Number(process.env.PG_POOL_MIN || 1))),
   idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 10_000
+  connectionTimeoutMillis: 8_000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
+  allowExitOnIdle: false
 });
 
 pool.on("error", (error) => {

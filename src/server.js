@@ -67,7 +67,7 @@ const authLimiter = rateLimit({
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 300,
+  limit: Math.max(300, Number(process.env.API_RATE_LIMIT || 1200)),
   standardHeaders: "draft-7",
   legacyHeaders: false
 });
@@ -83,23 +83,33 @@ app.use("/api/groups", apiLimiter, groupRoutes);
 app.use("/api/privacy", apiLimiter, privacyRoutes);
 app.use("/api/contacts", apiLimiter, contactsRoutes);
 
+// Liveness must not touch PostgreSQL: platform probes can confirm the process
+// is alive even during a brief database/network interruption.
+app.get("/health/live", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ status: "ok", service: "nexora-api" });
+});
+
+app.get("/health/ready", async (_req, res) => {
+  try {
+    await checkDatabase();
+    res.set("Cache-Control", "no-store");
+    res.json({ status: "ready", service: "nexora-api", database: "connected" });
+  } catch (error) {
+    console.error("Readiness check database failure:", error.message);
+    res.status(503).json({ status: "not_ready", service: "nexora-api", database: "unavailable" });
+  }
+});
+
+// Backward-compatible health endpoint used by existing deployments.
 app.get("/health", async (_req, res) => {
   try {
     await checkDatabase();
-
-    res.json({
-      status: "ok",
-      service: "nexora-api",
-      database: "connected"
-    });
+    res.set("Cache-Control", "no-store");
+    res.json({ status: "ok", service: "nexora-api", database: "connected" });
   } catch (error) {
     console.error("Health check database failure:", error.message);
-
-    res.status(503).json({
-      status: "degraded",
-      service: "nexora-api",
-      database: "unavailable"
-    });
+    res.status(503).json({ status: "degraded", service: "nexora-api", database: "unavailable" });
   }
 });
 
@@ -115,7 +125,11 @@ const io = new Server(server, {
   cors: {
     origin: allowedOrigins.length ? allowedOrigins : false
   },
-  transports: ["websocket", "polling"]
+  transports: ["websocket", "polling"],
+  pingInterval: 25_000,
+  pingTimeout: 20_000,
+  connectTimeout: 15_000,
+  maxHttpBufferSize: 1e6,
 });
 
 app.set('io', io);
@@ -224,6 +238,9 @@ const port = Number(process.env.PORT || 3000);
 try {
   await migrateDatabase();
   await checkDatabase();
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 30_000;
   server.listen(port, () => {
     console.log(`NEXORA API listening on ${port}`);
   });

@@ -1,7 +1,21 @@
 # NEXORA backend
 
-Node.js 20+, Express, PostgreSQL, bcrypt, JWT, and Socket.IO. The API implements account registration, login, access-token authentication, refresh-token rotation, logout, profiles, privacy-aware follows, blocks, cursor-paginated text posts, likes, comments/replies, saved posts, user search, report intake, and expiring text stories. Socket.IO authenticates access tokens and joins a per-user room; messaging, calls, and presence events are not implemented.
+Node.js 20+, Express, PostgreSQL, JWT and Socket.IO.
 
-See the repository root for [setup](../SETUP.md), [API documentation](../API_DOCUMENTATION.md), [migration details](../DATABASE_MIGRATIONS.md), [deployment steps](../DEPLOYMENT.md), and the [test report](../TEST_REPORT.md).
+The API includes phone/password authentication, profiles, social graph, posts/stories/reels foundations, direct/group messaging routes, message idempotency, media metadata, delivery/read receipts, typing events, call sessions and signalling, notifications, and storage integrations. Exact production capability still depends on configured external services and end-to-end testing.
 
-The backend applies only migrations missing from `schema_migrations`, each in a transaction under a PostgreSQL advisory lock. Text posts are the only implemented post type; do not attach unverified media keys. Never put `.env` or real credentials in source control.
+## Messaging delivery semantics
+
+- A message is `sent` after the API transaction commits.
+- It becomes `delivered` only after the receiving client acknowledges it (or after that client fetches it during chat history sync).
+- It becomes `read` after the receiving client opens the conversation and posts the read watermark.
+- The message send endpoint accepts `clientMessageId` for safe retry/idempotency.
+- The client batches delivery acknowledgements; the API returns `acknowledged: [{ id, deliveredAt }]` for UI reconciliation.
+
+The server does not mark a message delivered at insert time. This prevents false double ticks when the recipient is offline.
+
+## Operations
+
+Use `/health/live` for process liveness and `/health/ready` for database readiness. See the repository root `DEPLOYMENT.md` for Render settings and always-on hosting guidance. A free/suspended web-service plan cannot be kept awake reliably by application code.
+
+The backend applies missing SQL migrations under a PostgreSQL advisory lock. Back up production data before deploying schema changes. Never commit `.env`, database credentials, JWT secrets, storage credentials, Firebase Admin credentials, or TURN shared secrets.

@@ -232,23 +232,52 @@ router.get('/conversations/:id', async (req, res, next) => {
 router.get('/:id/messages', async (req, res, next) => {
   try {
     const conversationId = req.params.id;
-    if (!await isMember(conversationId, uid(req))) return res.sendStatus(404);
-    const before = req.query.before || null;
+    const userId = uid(req);
+    if (!await isMember(conversationId, userId)) return res.sendStatus(404);
+
+    // Flutter requests `cursor` and `limit`; accept the older `before` name too.
+    // Cursor carries timestamp + UUID so messages sharing a timestamp are not skipped.
+    const rawCursor = String(req.query.cursor || req.query.before || '');
+    const [cursorTime, cursorId] = rawCursor ? rawCursor.split('|', 2) : [];
+    const before = cursorTime && !Number.isNaN(Date.parse(cursorTime)) ? cursorTime : null;
+    const beforeId = before && cursorId && /^[0-9a-f-]{36}$/i.test(cursorId) ? cursorId : null;
+    const limit = Math.max(1, Math.min(100, Number.parseInt(String(req.query.limit || '40'), 10) || 40));
+
     const result = await pool.query(
       `SELECT m.*,u.username,u.display_name,
         reply.id AS reply_to_id, reply.body AS reply_body, reply.sender_id AS reply_sender_id,
         reply.deleted_at AS reply_deleted_at,
-        (SELECT mr.delivered_at FROM message_receipts mr WHERE mr.message_id=m.id AND mr.user_id=$2) AS delivered_at,
-        (SELECT mr.read_at FROM message_receipts mr WHERE mr.message_id=m.id AND mr.user_id=$2) AS read_at
+        CASE WHEN m.sender_id=$2 THEN
+          (SELECT MAX(mr.delivered_at) FROM message_receipts mr WHERE mr.message_id=m.id)
+          ELSE NULL END AS delivered_at,
+        CASE WHEN m.sender_id=$2 THEN
+          (SELECT MAX(mr.read_at) FROM message_receipts mr WHERE mr.message_id=m.id)
+          ELSE NULL END AS read_at
        FROM messages m JOIN users u ON u.id=m.sender_id
        LEFT JOIN messages reply ON reply.id=m.reply_to
        WHERE m.conversation_id=$1
-         AND ($3::timestamptz IS NULL OR m.created_at<$3)
+         AND ($3::timestamptz IS NULL OR m.created_at<$3::timestamptz
+              OR ($4::uuid IS NOT NULL AND m.created_at=$3::timestamptz AND m.id<$4::uuid))
          AND NOT EXISTS (SELECT 1 FROM message_hidden_for h WHERE h.message_id=m.id AND h.user_id=$2)
-       ORDER BY m.created_at DESC,m.id DESC LIMIT 50`,
-      [conversationId, uid(req), before]);
-    const messages = result.rows.reverse().map(serializeMessage);
-    return res.json({ messages, items: messages, nextCursor: null });
+       ORDER BY m.created_at DESC,m.id DESC LIMIT $5`,
+      [conversationId, userId, before, beforeId, limit]);
+    const rows = result.rows;
+    const messages = rows.slice().reverse().map(serializeMessage);
+    const oldest = rows.length === limit ? rows[rows.length - 1] : null;
+    const nextCursor = oldest
+      ? `${new Date(oldest.created_at).toISOString()}|${oldest.id}`
+      : null;
+    const peerRead = await pool.query(
+      `SELECT MAX(last_read_at) AS peer_last_read_at
+       FROM conversation_members
+       WHERE conversation_id=$1 AND user_id<>$2`,
+      [conversationId, userId]);
+    return res.json({
+      messages,
+      items: messages,
+      nextCursor,
+      peerLastReadAt: peerRead.rows[0]?.peer_last_read_at || null,
+    });
   } catch (error) { return next(error); }
 });
 
@@ -299,8 +328,8 @@ router.post('/:id/messages', async (req, res, next) => {
     await client.query('UPDATE conversations SET updated_at=NOW() WHERE id=$1', [conversationId]);
     const recipients = await client.query('SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND user_id<>$2', [conversationId, uid(req)]);
     await client.query(
-      `INSERT INTO message_receipts(message_id,user_id,delivered_at)
-       SELECT $1,user_id,NOW() FROM conversation_members WHERE conversation_id=$2 AND user_id<>$3
+      `INSERT INTO message_receipts(message_id,user_id)
+       SELECT $1,user_id FROM conversation_members WHERE conversation_id=$2 AND user_id<>$3
        ON CONFLICT(message_id,user_id) DO NOTHING`, [messageRow.id, conversationId, uid(req)]);
     await client.query('COMMIT');
     const full = await pool.query(
@@ -339,7 +368,15 @@ router.post('/:id/messages/delivered-batch', async (req, res, next) => {
         conversationId, id: row.message_id, messageId: row.message_id, deliveredAt: row.delivered_at,
       });
     }
-    return res.json({ ok: true, updated: result.rowCount, messageIds: result.rows.map((row) => row.message_id) });
+    return res.json({
+      ok: true,
+      updated: result.rowCount,
+      messageIds: result.rows.map((row) => row.message_id),
+      acknowledged: result.rows.map((row) => ({
+        id: row.message_id,
+        deliveredAt: row.delivered_at,
+      })),
+    });
   } catch (error) { return next(error); }
 });
 
@@ -407,12 +444,30 @@ router.post('/:id/read', async (req, res, next) => {
        SELECT id,$2,NOW(),NOW() FROM messages
        WHERE conversation_id=$1 AND sender_id<>$2 AND deleted_at IS NULL
        ON CONFLICT(message_id,user_id)
-       DO UPDATE SET delivered_at=COALESCE(message_receipts.delivered_at,NOW()),read_at=NOW()
-       RETURNING message_id`, [conversationId, uid(req)]);
-    const readPayload = { conversationId, userId: uid(req), messageIds: result.rows.map((row) => row.message_id), readAt: new Date().toISOString() };
+       DO UPDATE SET delivered_at=COALESCE(message_receipts.delivered_at,NOW()),
+                     read_at=COALESCE(message_receipts.read_at,NOW())
+       RETURNING message_id, delivered_at, read_at`,
+      [conversationId, uid(req)]);
+    const readAt = new Date().toISOString();
+    const readPayload = {
+      conversationId,
+      userId: uid(req),
+      readerId: uid(req),
+      messageIds: result.rows.map((row) => row.message_id),
+      readAt,
+    };
+    // Emit to the conversation for open chat views and directly to each sender
+    // so read receipts also arrive when the sender is viewing another screen.
     emitToConversation(req, conversationId, 'messages:read', readPayload);
     emitToConversation(req, conversationId, 'message:read', readPayload);
-    return res.json({ ok: true, updated: result.rowCount });
+    const senders = await pool.query(
+      `SELECT DISTINCT sender_id FROM messages
+       WHERE id=ANY($1::uuid[]) AND sender_id<>$2`,
+      [readPayload.messageIds, uid(req)]);
+    for (const row of senders.rows) {
+      req.app.get('io')?.to(`user:${row.sender_id}`).emit('message:read', readPayload);
+    }
+    return res.json({ ok: true, updated: result.rowCount, readAt, messageIds: readPayload.messageIds });
   } catch (error) { return next(error); }
 });
 
