@@ -447,11 +447,14 @@ router.post('/calls', async (req, res, next) => {
        VALUES($1,$2,$3,$4) RETURNING *`, [uid(req), calleeId, callType, conversationId || null]);
     const caller = await pool.query('SELECT username,display_name FROM users WHERE id=$1', [uid(req)]);
     const incoming = {
+      type: 'call',
       callId: result.rows[0].id,
       callerId: uid(req),
       fromUserId: uid(req),
+      actorId: uid(req),
       conversationId: conversationId || null,
       callerName: caller.rows[0]?.display_name || caller.rows[0]?.username || 'NEXORA user',
+      actorName: caller.rows[0]?.display_name || caller.rows[0]?.username || 'NEXORA user',
       media: callType,
       callType,
       createdAt: result.rows[0].started_at,

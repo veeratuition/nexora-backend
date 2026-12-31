@@ -253,7 +253,7 @@ export async function listComments(req, res, next) {
     );
     const hasMore = result.rows.length > page.limit;
     const comments = hasMore ? result.rows.slice(0, page.limit) : result.rows;
-    return res.json({ comments, nextCursor: hasMore ? createCursor(comments.at(-1)) : null });
+    return res.json({ comments, items: comments, nextCursor: hasMore ? createCursor(comments.at(-1)) : null });
   } catch (error) {
     return next(error);
   }
@@ -298,12 +298,22 @@ export async function createReport(req, res, next) {
     }
     if (input.targetType === "comment") {
       const target = await pool.query(
-        "SELECT post_id FROM comments WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT post_id, NULL::uuid AS reel_id FROM comments WHERE id = $1 AND deleted_at IS NULL UNION ALL SELECT NULL::uuid AS post_id, reel_id FROM reel_comments WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
         [input.targetId]
       );
-      if (!target.rowCount || !(await canViewPost(pool, req.user.sub, target.rows[0].post_id))) {
-        return res.status(404).json({ error: "REPORT_TARGET_NOT_FOUND" });
+      let visible = false;
+      if (target.rows[0]?.post_id) visible = await canViewPost(pool, req.user.sub, target.rows[0].post_id);
+      if (target.rows[0]?.reel_id) {
+        const reel = await pool.query(
+          `SELECT 1 FROM reels r JOIN users u ON u.id=r.author_id
+           WHERE r.id=$2 AND r.deleted_at IS NULL AND r.processing_status='ready'
+             AND (r.author_id=$1 OR NOT u.is_private OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=r.author_id))
+             AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.blocker_id=$1 AND b.blocked_user_id=r.author_id) OR (b.blocker_id=r.author_id AND b.blocked_user_id=$1))`,
+          [req.user.sub, target.rows[0].reel_id]
+        );
+        visible = reel.rowCount > 0;
       }
+      if (!visible) return res.status(404).json({ error: "REPORT_TARGET_NOT_FOUND" });
     } else if (input.targetType === "story") {
       const target = await pool.query(
         `SELECT 1 FROM stories s
