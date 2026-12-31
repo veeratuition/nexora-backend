@@ -92,7 +92,7 @@ router.get('/conversations', async (req, res, next) => {
          ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_message,
         (SELECT COUNT(*)::int FROM messages m
          WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.deleted_at IS NULL
-           AND m.created_at>COALESCE(cm.last_read_at,'epoch'::timestamptz)) AS unread_count
+           AND m.created_at>GREATEST(COALESCE(cm.last_read_at,'epoch'::timestamptz), COALESCE(cm.cleared_at,'epoch'::timestamptz))) AS unread_count
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
        WHERE cm.user_id=$1 ORDER BY c.updated_at DESC LIMIT 100`,
       [uid(req)],
@@ -522,6 +522,29 @@ router.post('/calls', async (req, res, next) => {
   } catch (error) { return next(error); }
 });
 
+// Conversation actions used by the Flutter chat menu.
+router.post('/:id/actions', async (req, res, next) => {
+  try {
+    const conversationId = req.params.id;
+    const userId = uid(req);
+    const action = String(req.body?.action || '').toLowerCase();
+    if (!['clear', 'delete'].includes(action)) {
+      return res.status(400).json({ error: 'UNSUPPORTED_CONVERSATION_ACTION' });
+    }
+    const result = await pool.query(
+      `UPDATE conversation_members SET cleared_at=NOW(), last_read_at=NOW()
+       WHERE conversation_id=$1 AND user_id=$2 RETURNING cleared_at`,
+      [conversationId, userId],
+    );
+    if (!result.rowCount) return res.sendStatus(404);
+    const clearedAt = result.rows[0].cleared_at;
+    req.app.get('io')?.to(`user:${userId}`).emit('conversation:cleared', {
+      conversationId, userId, clearedAt,
+    });
+    return res.json({ ok: true, clearedAt, data: { clearedAt } });
+  } catch (error) { return next(error); }
+});
+
 // Keep the static history route before /calls/:id so Express does not
 // interpret the word 'history' as a call UUID.
 router.get('/calls/history', async (req, res, next) => {
@@ -536,7 +559,9 @@ router.get('/calls/history', async (req, res, next) => {
           'displayName',CASE WHEN c.caller_id=$1 THEN b.display_name ELSE a.display_name END,
           'photoUrl',CASE WHEN c.caller_id=$1 THEN b.avatar_key ELSE a.avatar_key END) AS peer
        FROM call_sessions c JOIN users a ON a.id=c.caller_id JOIN users b ON b.id=c.callee_id
-       WHERE c.caller_id=$1 OR c.callee_id=$1 ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
+       WHERE (c.caller_id=$1 OR c.callee_id=$1)
+         AND NOT EXISTS (SELECT 1 FROM call_history_hidden h WHERE h.call_id=c.id AND h.user_id=$1)
+       ORDER BY c.started_at DESC LIMIT 100`, [uid(req)]);
     const calls = result.rows.map((row) => ({
       ...row,
       peer: row.peer ? { ...row.peer, photoUrl: publicMediaUrl(row.peer.photoUrl) } : row.peer,
@@ -547,7 +572,13 @@ router.get('/calls/history', async (req, res, next) => {
 
 router.delete('/calls', async (req, res, next) => {
   try {
-    await pool.query('DELETE FROM call_sessions WHERE caller_id=$1 OR callee_id=$1', [uid(req)]);
+    await pool.query(
+      `INSERT INTO call_history_hidden(call_id,user_id)
+       SELECT c.id,$1 FROM call_sessions c
+       WHERE c.caller_id=$1 OR c.callee_id=$1
+       ON CONFLICT(call_id,user_id) DO UPDATE SET hidden_at=NOW()`,
+      [uid(req)],
+    );
     return res.json({ ok: true });
   } catch (error) { return next(error); }
 });
@@ -555,7 +586,11 @@ router.delete('/calls', async (req, res, next) => {
 router.delete('/calls/:id', async (req, res, next) => {
   try {
     const result = await pool.query(
-      'DELETE FROM call_sessions WHERE id=$1 AND (caller_id=$2 OR callee_id=$2) RETURNING id',
+      `INSERT INTO call_history_hidden(call_id,user_id)
+       SELECT id,$2 FROM call_sessions
+       WHERE id=$1 AND (caller_id=$2 OR callee_id=$2)
+       ON CONFLICT(call_id,user_id) DO UPDATE SET hidden_at=NOW()
+       RETURNING call_id`,
       [req.params.id, uid(req)],
     );
     if (!result.rowCount) return res.status(404).json({ error: 'CALL_NOT_FOUND' });

@@ -19,6 +19,35 @@ router.get("/search", searchUsers);
 router.get("/me/follow-requests", listFollowRequests);
 router.patch("/me/follow-requests/:username", decideFollowRequest);
 router.patch("/me", updateProfile);
+// Attach a completed, authenticated avatar/cover upload to the signed-in profile.
+router.post("/me/media", async (req, res, next) => {
+  try {
+    const key = String(req.body?.mediaId ?? req.body?.key ?? "").trim();
+    const field = String(req.body?.field ?? "avatar").trim();
+    if (!["avatar", "photo", "cover"].includes(field)) {
+      return res.status(400).json({ error: "INVALID_PROFILE_MEDIA_FIELD" });
+    }
+    if (!key || key.length > 1024 || !key.startsWith(`avatar/${req.user.sub}/`)) {
+      return res.status(400).json({ error: "INVALID_PROFILE_MEDIA_KEY" });
+    }
+    const column = field === "cover" ? "cover_key" : "avatar_key";
+    const result = await pool.query(
+      `UPDATE users SET ${column}=$2, updated_at=NOW()
+       WHERE id=$1
+       RETURNING id, username, display_name, avatar_key, cover_key, bio, website, is_private`,
+      [req.user.sub, key]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "PROFILE_NOT_FOUND" });
+    const row = result.rows[0];
+    const base = (process.env.MEDIA_PUBLIC_BASE_URL || "").trim().replace(/\/$/, "");
+    const mediaUrl = (value) => value && base
+      ? `${base}/${String(value).split("/").map(encodeURIComponent).join("/")}` : null;
+    return res.json({ profile: { ...row, displayName: row.display_name,
+      avatarKey: row.avatar_key, coverKey: row.cover_key,
+      avatarUrl: mediaUrl(row.avatar_key), photoUrl: mediaUrl(row.avatar_key),
+      coverUrl: mediaUrl(row.cover_key) } });
+  } catch (error) { return next(error); }
+});
 // Self-profile endpoint: does not depend on a username cached by the client.
 router.get("/me", async (req, res, next) => {
   try {

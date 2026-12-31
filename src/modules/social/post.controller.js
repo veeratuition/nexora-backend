@@ -161,6 +161,24 @@ export async function getFeed(req, res, next) {
   }
 }
 
+export async function getPost(req, res, next) {
+  try {
+    if (!validPostId(req.params.postId)) return res.status(400).json({ error: "INVALID_POST_ID" });
+    if (!(await canViewPost(pool, req.user.sub, req.params.postId))) {
+      return res.status(404).json({ error: "POST_NOT_FOUND" });
+    }
+    const result = await pool.query(
+      `${postSelection} WHERE p.id=$2 AND p.deleted_at IS NULL`,
+      [req.user.sub, req.params.postId]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "POST_NOT_FOUND" });
+    const post = serializePost(result.rows[0]);
+    return res.json({ post, data: post });
+  } catch (error) {
+    return next(error);
+  }
+}
+
 export async function updatePost(req, res, next) {
   try {
     if (!validPostId(req.params.postId)) return res.status(400).json({ error: "INVALID_POST_ID" });

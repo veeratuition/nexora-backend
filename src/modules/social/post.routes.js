@@ -6,6 +6,7 @@ import {
   createReport,
   deletePost,
   getFeed,
+  getPost,
   listComments,
   setPostLike,
   setPostSaved,
@@ -15,6 +16,7 @@ import {
 const router = Router();
 router.use(requireAuth);
 router.get("/feed", getFeed);
+router.get("/:postId", getPost);
 router.post("/", createPost);
 router.post("/reports", createReport);
 router.get("/:postId/comments", listComments);
