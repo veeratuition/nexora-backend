@@ -256,6 +256,12 @@ router.get('/:id/messages', async (req, res, next) => {
        FROM messages m JOIN users u ON u.id=m.sender_id
        LEFT JOIN messages reply ON reply.id=m.reply_to
        WHERE m.conversation_id=$1
+         -- A clear/delete is per-member: never return messages created before
+         -- this member's clear watermark, even on a fresh history request.
+         AND m.created_at > COALESCE((
+           SELECT cm.cleared_at FROM conversation_members cm
+           WHERE cm.conversation_id=$1 AND cm.user_id=$2
+         ), 'epoch'::timestamptz)
          AND ($3::timestamptz IS NULL OR m.created_at<$3::timestamptz
               OR ($4::uuid IS NOT NULL AND m.created_at=$3::timestamptz AND m.id<$4::uuid))
          AND NOT EXISTS (SELECT 1 FROM message_hidden_for h WHERE h.message_id=m.id AND h.user_id=$2)
