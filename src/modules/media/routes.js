@@ -8,6 +8,34 @@ const storageConfigured = Boolean(bucket && process.env.S3_ACCESS_KEY_ID && proc
 function hmac(key, value) { return createHmac('sha256', key).update(value).digest(); }
 function sha(value) { return createHash('sha256').update(value).digest('hex'); }
 function awsEncode(value) { return encodeURIComponent(value).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`); }
+function createDownloadUrl(key) {
+  const region = process.env.S3_REGION || 'auto';
+  const endpoint = process.env.S3_ENDPOINT || `https://s3.${region}.amazonaws.com`;
+  const base = new URL(endpoint);
+  const path = `${base.pathname.replace(/\/$/, '')}/${awsEncode(bucket)}/${key.split('/').map(awsEncode).join('/')}`;
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const date = amzDate.slice(0, 8);
+  const scope = `${date}/${region}/s3/aws4_request`;
+  const query = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${process.env.S3_ACCESS_KEY_ID}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': '3600',
+    'X-Amz-SignedHeaders': 'host',
+  });
+  const canonicalQuery = [...query.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${awsEncode(k)}=${awsEncode(v)}`).join('&');
+  const canonical = `GET\n${path}\n${canonicalQuery}\nhost:${base.host}\n\nhost\nUNSIGNED-PAYLOAD`;
+  const toSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha(canonical)}`;
+  const kDate = hmac(`AWS4${process.env.S3_SECRET_ACCESS_KEY}`, date);
+  const kRegion = hmac(kDate, region);
+  const kService = hmac(kRegion, 's3');
+  const kSigning = hmac(kService, 'aws4_request');
+  const signature = createHmac('sha256', kSigning).update(toSign).digest('hex');
+  return `${base.origin}${path}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
 function createUploadUrl(key) {
   const region = process.env.S3_REGION || 'auto';
   const endpoint = process.env.S3_ENDPOINT || `https://s3.${region}.amazonaws.com`;
@@ -76,9 +104,13 @@ router.get('/url', async (req, res, next) => {
       [key, req.user.sub],
     );
     if (!visible.rows[0]?.can_view) return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
-    const url = publicMediaUrl(key);
-    if (!url) return res.status(503).json({ error: 'MEDIA_PUBLIC_URL_NOT_CONFIGURED' });
-    return res.json({ url, key, contentType: mediaContentType(key) });
+    // Prefer a short-lived signed GET URL. This works with private S3/R2
+    // buckets too; a public CDN URL is only a fallback when credentials are
+    // intentionally not configured for read signing.
+    const canSign = Boolean(bucket && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY && (process.env.S3_ENDPOINT || process.env.S3_REGION));
+    const url = canSign ? createDownloadUrl(key) : publicMediaUrl(key);
+    if (!url) return res.status(503).json({ error: 'MEDIA_DELIVERY_NOT_CONFIGURED', message: 'Configure S3 credentials and endpoint, or MEDIA_PUBLIC_BASE_URL.' });
+    return res.json({ url, key, contentType: mediaContentType(key), expiresIn: canSign ? 3600 : null });
   } catch (error) { return next(error); }
 });
 
