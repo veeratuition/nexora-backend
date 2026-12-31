@@ -17,7 +17,7 @@ router.post('/match',async(req,res,next)=>{
     const r=await pool.query(
       `SELECT id,username,display_name,avatar_key,phone_hash FROM users
        WHERE phone_hash=ANY($1::text[]) AND id<>$2 LIMIT 500`,[hashes,req.user.sub]);
-    res.json({items:r.rows.map(({phone_hash,...user})=>({...user,displayName:user.display_name,photoUrl:user.avatar_key,contactIndex:hashToIndex.get(phone_hash)}))});
+    res.json({items:r.rows.map(({phone_hash,...user})=>({...user,displayName:user.display_name,photoUrl:user.avatar_key,avatarKey:user.avatar_key,contactIndex:hashToIndex.get(phone_hash)}))});
   }catch(e){next(e)}
 });
 export default router;
