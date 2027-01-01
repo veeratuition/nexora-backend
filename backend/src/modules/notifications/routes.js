@@ -1,0 +1,11 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { pool } from '../../config/db.js';
+import { requireAuth } from '../../middleware/auth.js';
+const router=Router(); router.use(requireAuth);
+router.get('/',async(req,res,next)=>{try{const r=await pool.query(`SELECT n.id,n.type,n.payload,n.read_at AS "readAt",n.created_at AS "createdAt",n.actor_id AS "actorId",CASE WHEN u.id IS NULL THEN NULL ELSE json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key) END AS actor FROM notifications n LEFT JOIN users u ON u.id=n.actor_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 100`,[req.user.sub]);res.json({items:r.rows});}catch(e){next(e);}});
+router.post('/:id/read',async(req,res,next)=>{try{const r=await pool.query('UPDATE notifications SET read_at=COALESCE(read_at,NOW()) WHERE id=$1 AND user_id=$2 RETURNING id,read_at',[req.params.id,req.user.sub]);if(!r.rowCount)return res.status(404).json({error:'NOTIFICATION_NOT_FOUND'});res.json({notification:r.rows[0]});}catch(e){next(e);}});
+router.delete('/:id',async(req,res,next)=>{try{const r=await pool.query('DELETE FROM notifications WHERE id=$1 AND user_id=$2',[req.params.id,req.user.sub]);if(!r.rowCount)return res.status(404).json({error:'NOTIFICATION_NOT_FOUND'});res.status(204).end();}catch(e){next(e);}});
+router.delete('/',async(req,res,next)=>{try{await pool.query('DELETE FROM notifications WHERE user_id=$1',[req.user.sub]);res.status(204).end();}catch(e){next(e);}});
+router.post('/device-token',async(req,res,next)=>{try{const input=z.object({token:z.string().min(20).max(4096),platform:z.enum(['android','ios','web'])}).parse(req.body);await pool.query(`INSERT INTO push_devices(user_id,token,platform) VALUES($1,$2,$3) ON CONFLICT(token) DO UPDATE SET user_id=EXCLUDED.user_id,platform=EXCLUDED.platform,updated_at=NOW()`,[req.user.sub,input.token,input.platform]);res.status(204).end();}catch(e){if(e.name==='ZodError')return res.status(400).json({error:'VALIDATION_ERROR'});next(e);}});
+export default router;
