@@ -1,0 +1,10 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { pool } from '../../config/db.js';
+import { requireAuth } from '../../middleware/auth.js';
+const router=Router();router.use(requireAuth);const uid=req=>req.user.sub;
+router.get('/',async(req,res,next)=>{try{const r=await pool.query('SELECT is_private FROM users WHERE id=$1',[uid(req)]);if(!r.rowCount)return res.sendStatus(404);res.json({isPrivate:r.rows[0].is_private})}catch(e){next(e)}});
+router.patch('/',async(req,res,next)=>{const p=z.object({isPrivate:z.boolean()}).safeParse(req.body);if(!p.success)return res.status(400).json({error:'INVALID_PRIVACY_SETTINGS'});try{const r=await pool.query('UPDATE users SET is_private=$2,updated_at=NOW() WHERE id=$1 RETURNING is_private',[uid(req),p.data.isPrivate]);res.json({isPrivate:r.rows[0].is_private})}catch(e){next(e)}});
+router.get('/blocked',async(req,res,next)=>{try{const r=await pool.query(`SELECT u.id,u.username,u.display_name,u.avatar_key,b.created_at FROM blocked_users b JOIN users u ON u.id=b.blocked_user_id WHERE b.blocker_id=$1 ORDER BY b.created_at DESC`,[uid(req)]);res.json({items:r.rows})}catch(e){next(e)}});
+router.delete('/blocked/:userId',async(req,res,next)=>{try{const r=await pool.query('DELETE FROM blocked_users WHERE blocker_id=$1 AND blocked_user_id=$2 RETURNING blocked_user_id',[uid(req),req.params.userId]);if(!r.rowCount)return res.sendStatus(404);res.json({ok:true})}catch(e){next(e)}});
+export default router;
