@@ -5,7 +5,7 @@ import { loginSchema, registerSchema } from "../modules/auth/schemas.js";
 import { z } from "zod";
 
 function refreshExpiry() {
-  const days = Number(process.env.REFRESH_TOKEN_DAYS || 30);
+  const days = Number(process.env.REFRESH_TOKEN_DAYS || 365);
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
 }
 

@@ -15,6 +15,8 @@ export async function getProfile(req, res, next) {
     const result = await pool.query(
       `SELECT u.id, u.username, u.display_name, u.avatar_key, u.cover_key,
               u.bio, u.website, u.is_private, u.created_at,
+              (SELECT up.last_seen_at FROM user_presence up WHERE up.user_id=u.id) AS last_seen_at,
+              (SELECT (up.updated_at > NOW() - INTERVAL '75 seconds') FROM user_presence up WHERE up.user_id=u.id) AS is_online,
               (SELECT COUNT(*)::int FROM follows f WHERE f.following_id = u.id) AS followers_count,
               (SELECT COUNT(*)::int FROM follows f WHERE f.follower_id = u.id) AS following_count,
               (SELECT COUNT(*)::int FROM posts p WHERE p.author_id = u.id AND p.deleted_at IS NULL) AS posts_count,
@@ -55,7 +57,8 @@ export async function getProfile(req, res, next) {
       postCount: row.posts_count,
       isFollowing: row.is_following,
       followRequested: row.follow_request_status === "pending",
-      canViewPrivateContent: !row.is_private || row.is_following || row.id === req.user.sub
+      canViewPrivateContent: !row.is_private || row.is_following || row.id === req.user.sub,
+      presence: { online: row.is_online === true, lastSeenAt: row.last_seen_at ?? null }
     };
     return res.json({ profile });
   } catch (error) {

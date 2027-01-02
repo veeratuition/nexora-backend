@@ -52,7 +52,7 @@ function createUploadUrl(key) {
   const signature=createHmac('sha256',kSigning).update(toSign).digest('hex');
   return `${base.origin}${path}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
-const mimeExt = { 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/heic':'heic','video/mp4':'mp4','video/quicktime':'mov','audio/m4a':'m4a','audio/aac':'aac','audio/mpeg':'mp3','audio/ogg':'ogg' };
+const mimeExt = { 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/heic':'heic','video/mp4':'mp4','video/quicktime':'mov','audio/m4a':'m4a','audio/mp4':'m4a','audio/aac':'aac','audio/mpeg':'mp3','audio/ogg':'ogg','audio/wav':'wav' };
 router.post('/presign', async (req,res,next)=>{ try { if(!storageConfigured) return res.status(503).json({error:'OBJECT_STORAGE_NOT_CONFIGURED',message:'Configure S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_ENDPOINT/S3_REGION and MEDIA_PUBLIC_BASE_URL on the backend host.'}); const {contentType,byteSize,purpose='post'}=req.body||{}; if(!mimeExt[contentType] || !Number.isSafeInteger(byteSize) || byteSize<1 || byteSize>250*1024*1024 || !['post','reel','story','chat','avatar'].includes(purpose)) return res.status(400).json({error:'INVALID_MEDIA'}); const key=`${purpose}/${req.user.sub}/${new Date().toISOString().slice(0,10)}/${randomUUID()}.${mimeExt[contentType]}`;  const uploadUrl=createUploadUrl(key); res.json({key,uploadUrl,publicUrl:publicMediaUrl(key),expiresIn:300}); } catch(e){next(e);} });
 router.post('/posts', async(req,res,next)=>{const cx=await pool.connect();try{const {key,caption='',visibility='public',mediaType='image',mimeType='image/jpeg',byteSize=1}=req.body||{};if(typeof key!=='string'||!key.startsWith(`post/${req.user.sub}/`)||!['image','video'].includes(mediaType)||typeof caption!=='string'||caption.length>2200||!Number.isSafeInteger(byteSize)||byteSize<1)return res.status(400).json({error:'INVALID_POST_MEDIA'});await cx.query('BEGIN');const post=await cx.query('INSERT INTO posts(author_id,caption,visibility) VALUES($1,$2,$3) RETURNING id',[req.user.sub,caption,visibility]);await cx.query('INSERT INTO post_media(post_id,storage_key,media_type,mime_type,byte_size) VALUES($1,$2,$3,$4,$5)',[post.rows[0].id,key,mediaType,mimeType,byteSize]);await cx.query('COMMIT');res.status(201).json({postId:post.rows[0].id,key});}catch(e){await cx.query('ROLLBACK');next(e);}finally{cx.release();}});
 function publicMediaUrl(key) {
@@ -68,6 +68,11 @@ function mediaContentType(key) {
   const extension = String(key || '').split('.').pop()?.toLowerCase();
   if (extension === 'mov') return 'video/quicktime';
   if (extension === 'webm') return 'video/webm';
+  if (extension === 'm4a') return 'audio/mp4';
+  if (extension === 'aac') return 'audio/aac';
+  if (extension === 'mp3') return 'audio/mpeg';
+  if (extension === 'ogg') return 'audio/ogg';
+  if (extension === 'wav') return 'audio/wav';
   return 'video/mp4';
 }
 

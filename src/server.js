@@ -149,8 +149,84 @@ io.use((socket, next) => {
   }
 });
 
+async function registerPresenceSocket(userId, socketId) {
+  const client = await pool.connect();
+  let becameOnline = false;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [userId]);
+    const before = await client.query('SELECT COUNT(*)::int AS count FROM user_presence_sessions WHERE user_id=$1 AND last_heartbeat_at > NOW() - INTERVAL \'75 seconds\'', [userId]);
+    await client.query(
+      `INSERT INTO user_presence_sessions(socket_id,user_id,last_heartbeat_at)
+       VALUES($1,$2,NOW()) ON CONFLICT(socket_id) DO UPDATE SET user_id=EXCLUDED.user_id,last_heartbeat_at=NOW()`,
+      [socketId, userId],
+    );
+    await client.query(
+      `INSERT INTO user_presence(user_id,last_seen_at,updated_at) VALUES($1,NOW(),NOW())
+       ON CONFLICT(user_id) DO UPDATE SET updated_at=NOW()`, [userId],
+    );
+    becameOnline = before.rows[0].count === 0;
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+  if (becameOnline) io.emit('presence:changed', { userId, uid: userId, online: true, lastSeenAt: null });
+}
+
+async function unregisterPresenceSocket(userId, socketId) {
+  const client = await pool.connect();
+  let becameOffline = false;
+  let lastSeenAt = null;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [userId]);
+    await client.query('DELETE FROM user_presence_sessions WHERE socket_id=$1 AND user_id=$2', [socketId, userId]);
+    const remaining = await client.query(
+      `SELECT COUNT(*)::int AS count FROM user_presence_sessions
+       WHERE user_id=$1 AND last_heartbeat_at > NOW() - INTERVAL '75 seconds'`, [userId]);
+    if (remaining.rows[0].count === 0) {
+      const saved = await client.query(
+        `INSERT INTO user_presence(user_id,last_seen_at,updated_at) VALUES($1,NOW(),NOW())
+         ON CONFLICT(user_id) DO UPDATE SET last_seen_at=NOW(),updated_at=NOW() - INTERVAL '76 seconds'
+         RETURNING last_seen_at`, [userId]);
+      lastSeenAt = saved.rows[0]?.last_seen_at?.toISOString?.() ?? null;
+      becameOffline = true;
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+  if (becameOffline) io.emit('presence:changed', { userId, uid: userId, online: false, lastSeenAt });
+}
+
 io.on("connection", (socket) => {
   socket.join(`user:${socket.data.userId}`);
+  const userId = socket.data.userId;
+  socket.data.presenceActive = true;
+  socket.data.presenceRegistration = registerPresenceSocket(userId, socket.id);
+  socket.data.presenceRegistration.catch((error) => console.error('Presence connect update failed:', error.message));
+  socket.on('presence:heartbeat', () => {
+    if (!socket.data.presenceActive) return;
+    void pool.query(
+      `UPDATE user_presence_sessions SET last_heartbeat_at=NOW() WHERE socket_id=$1 AND user_id=$2`,
+      [socket.id, userId],
+    ).then(() => pool.query('UPDATE user_presence SET updated_at=NOW() WHERE user_id=$1', [userId]))
+      .catch((error) => console.error('Presence heartbeat update failed:', error.message));
+  });
+  socket.on('presence:set', ({ active } = {}) => {
+    if (active === true && !socket.data.presenceActive) {
+      socket.data.presenceActive = true;
+      socket.data.presenceRegistration = registerPresenceSocket(userId, socket.id);
+      socket.data.presenceRegistration.catch((error) => console.error('Presence resume update failed:', error.message));
+    } else if (active === false && socket.data.presenceActive) {
+      socket.data.presenceActive = false;
+      void Promise.resolve(socket.data.presenceRegistration)
+        .then(() => unregisterPresenceSocket(userId, socket.id))
+        .catch((error) => console.error('Presence background update failed:', error.message));
+    }
+  });
   socket.on("conversation:join", async ({ conversationId } = {}) => {
     if (typeof conversationId !== "string" || conversationId.length > 100) return;
     try {
@@ -208,6 +284,16 @@ io.on("connection", (socket) => {
       });
     } catch (error) { console.error("Delivery receipt update failed:", error.message); }
   });
+  socket.on("call:heartbeat", async ({ callId } = {}) => {
+    if (typeof callId !== "string") return;
+    try {
+      await pool.query(
+        `UPDATE call_sessions SET last_heartbeat_at=NOW()
+         WHERE id=$1 AND status='accepted' AND (caller_id=$2 OR callee_id=$2)`,
+        [callId, socket.data.userId],
+      );
+    } catch (error) { console.error("Call heartbeat update failed:", error.message); }
+  });
   socket.on("call:signal", async ({ toUserId, callId, signal, kind } = {}) => {
     if (typeof toUserId !== "string" || typeof callId !== "string" || !signal || !["offer", "answer", "ice", "hangup"].includes(kind)) return;
     try {
@@ -227,10 +313,62 @@ io.on("connection", (socket) => {
       });
     } catch (error) { console.error("Call signalling authorization failed:", error.message); }
   });
-  socket.emit("system:connected", {
-    connected: true
+  socket.emit("system:connected", { connected: true });
+  socket.on('disconnect', () => {
+    if (socket.data.presenceActive) {
+      socket.data.presenceActive = false;
+      void Promise.resolve(socket.data.presenceRegistration)
+        .then(() => unregisterPresenceSocket(userId, socket.id))
+        .catch((error) => console.error('Presence disconnect update failed:', error.message));
+    }
   });
 });
+
+// Recover abandoned call records after clients lose power or network access.
+// A connected client refreshes last_heartbeat_at every 30 seconds.
+const presenceJanitor = setInterval(async () => {
+  try {
+    const expired = await pool.query(
+      `DELETE FROM user_presence_sessions
+       WHERE last_heartbeat_at < NOW() - INTERVAL '75 seconds'
+       RETURNING user_id`,
+    );
+    const userIds = [...new Set(expired.rows.map((row) => row.user_id))];
+    for (const userId of userIds) {
+      const active = await pool.query(
+        `SELECT 1 FROM user_presence_sessions
+         WHERE user_id=$1 AND last_heartbeat_at > NOW() - INTERVAL '75 seconds' LIMIT 1`, [userId]);
+      if (active.rowCount) continue;
+      const saved = await pool.query(
+        `UPDATE user_presence SET last_seen_at=NOW(),updated_at=NOW() - INTERVAL '76 seconds'
+         WHERE user_id=$1 AND updated_at < NOW() - INTERVAL '75 seconds'
+         RETURNING last_seen_at`, [userId]);
+      if (saved.rowCount) io.emit('presence:changed', {
+        userId, uid: userId, online: false,
+        lastSeenAt: saved.rows[0].last_seen_at?.toISOString?.() ?? null,
+      });
+    }
+  } catch (error) { console.error('Presence expiry job failed:', error.message); }
+}, 30_000);
+presenceJanitor.unref?.();
+
+const callJanitor = setInterval(async () => {
+  try {
+    const stale = await pool.query(
+      `UPDATE call_sessions
+       SET status=CASE WHEN status='ringing' THEN 'missed' ELSE 'ended' END, ended_at=COALESCE(ended_at,NOW())
+       WHERE (status='ringing' AND started_at < NOW() - INTERVAL '60 seconds')
+          OR (status='accepted' AND COALESCE(last_heartbeat_at, answered_at, started_at) < NOW() - INTERVAL '120 seconds')
+       RETURNING id, caller_id, callee_id, status`,
+    );
+    for (const call of stale.rows) {
+      const event = { callId: call.id, status: call.status, byUserId: null, reason: 'heartbeat_timeout' };
+      io.to(`user:${call.caller_id}`).emit('call:ended', event);
+      io.to(`user:${call.callee_id}`).emit('call:ended', event);
+    }
+  } catch (error) { console.error('Call cleanup job failed:', error.message); }
+}, 30_000);
+callJanitor.unref?.();
 
 const port = Number(process.env.PORT || 3000);
 

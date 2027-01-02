@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { pool } from "../../config/db.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { parseCursor, createCursor } from "./schemas.js";
 import {
   blockUser,
   decideFollowRequest,
@@ -54,6 +55,8 @@ router.get("/me", async (req, res, next) => {
     const result = await pool.query(
       `SELECT u.id, u.username, u.display_name, u.avatar_key, u.cover_key,
               u.bio, u.website, u.is_private, u.created_at,
+              (SELECT up.last_seen_at FROM user_presence up WHERE up.user_id=u.id) AS last_seen_at,
+              (SELECT (up.updated_at > NOW() - INTERVAL '75 seconds') FROM user_presence up WHERE up.user_id=u.id) AS is_online,
               (SELECT COUNT(*)::int FROM follows f WHERE f.following_id=u.id) AS followers_count,
               (SELECT COUNT(*)::int FROM follows f WHERE f.follower_id=u.id) AS following_count,
               (SELECT COUNT(*)::int FROM posts p WHERE p.author_id=u.id AND p.deleted_at IS NULL) AS posts_count,
@@ -81,7 +84,8 @@ router.get("/me", async (req, res, next) => {
       postCount: row.posts_count,
       isFollowing: false,
       followRequested: false,
-      canViewPrivateContent: true
+      canViewPrivateContent: true,
+      presence: { online: row.is_online === true, lastSeenAt: row.last_seen_at ?? null }
     }});
   } catch (error) { return next(error); }
 });
@@ -89,18 +93,69 @@ router.put("/:username/follow", followUser);
 router.delete("/:username/follow", unfollowUser);
 router.post("/:username/block", blockUser);
 router.delete("/:username/block", unblockUser);
-router.get("/:username/posts", async (req, res, next) => {
+// Cursor-paginated profile content endpoint used by Flutter ApiPageList.
+// Supports the current /users/:id/posts contract and legacy /profiles/:id/posts.
+async function listProfileContent(req, res, next) {
   try {
-    const result = await pool.query(
-      `SELECT p.id,p.caption,p.created_at,u.username,
-        COALESCE((SELECT json_agg(json_build_object('key',pm.storage_key,'type',pm.media_type,'mimeType',pm.mime_type) ORDER BY pm.created_at) FROM post_media pm WHERE pm.post_id=p.id),'[]'::json) AS media
-       FROM posts p JOIN users u ON u.id=p.author_id
-       WHERE (u.username=$2 OR u.id::text=$2) AND p.deleted_at IS NULL
-         AND (p.author_id=$1 OR p.visibility='public' OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=p.author_id))
-       ORDER BY p.created_at DESC LIMIT 100`, [req.user.sub, req.params.username.toLowerCase()]);
-    return res.json({ posts: result.rows });
+    const identifier = String(req.params.userId ?? req.params.username ?? '').trim().replace(/^@/, '');
+    const type = req.query.type === 'reel' ? 'reel' : 'post';
+    const limit = Math.min(50, Math.max(1, Number.parseInt(String(req.query.limit ?? '20'), 10) || 20));
+    const cursor = parseCursor(req.query.cursor);
+    if (cursor === undefined) return res.status(400).json({ error: 'INVALID_CURSOR' });
+    const owner = await pool.query('SELECT id FROM users WHERE id::text=$1 OR LOWER(username)=LOWER($1) LIMIT 1', [identifier]);
+    if (!owner.rowCount) return res.status(404).json({ error: 'PROFILE_NOT_FOUND' });
+    const ownerId = owner.rows[0].id;
+    const allowed = await pool.query(
+      `SELECT 1 FROM users u WHERE u.id=$1 AND (u.id=$2 OR NOT u.is_private OR EXISTS(
+         SELECT 1 FROM follows f WHERE f.follower_id=$2 AND f.following_id=u.id))`,
+      [ownerId, req.user.sub]);
+    if (!allowed.rowCount) return res.status(403).json({ error: 'PROFILE_PRIVATE' });
+    let rows;
+    if (type === 'reel') {
+      const result = await pool.query(
+        `SELECT r.id,r.author_id,r.caption,r.media_key,r.thumbnail_key,r.created_at,
+                u.username,u.display_name,u.avatar_key,
+                (SELECT COUNT(*)::int FROM reel_likes l WHERE l.reel_id=r.id) AS likes_count,
+                (SELECT COUNT(*)::int FROM reel_comments c WHERE c.reel_id=r.id AND c.deleted_at IS NULL) AS comments_count
+         FROM reels r JOIN users u ON u.id=r.author_id
+         WHERE r.author_id=$1 AND r.deleted_at IS NULL AND r.processing_status='ready'
+           AND ($2::timestamptz IS NULL OR (r.created_at,r.id)<($2::timestamptz,$3::uuid))
+         ORDER BY r.created_at DESC,r.id DESC LIMIT $4`,
+        [ownerId, cursor?.createdAt ?? null, cursor?.id ?? null, limit + 1]);
+      rows = result.rows.map((r) => ({ ...r, authorId:r.author_id,
+        author:{id:r.author_id,username:r.username,displayName:r.display_name,avatarKey:r.avatar_key},
+        media:[{key:r.media_key,type:'video',mimeType:'video/mp4'}], mediaKey:r.media_key,
+        thumbnailKey:r.thumbnail_key, likeCount:r.likes_count, commentCount:r.comments_count,
+        createdAt:r.created_at }));
+    } else {
+      const result = await pool.query(
+        `SELECT p.id,p.author_id,p.caption,p.visibility,p.created_at,p.updated_at,
+                u.username,u.display_name,u.avatar_key,
+                (SELECT COUNT(*)::int FROM post_likes l WHERE l.post_id=p.id) AS likes_count,
+                (SELECT COUNT(*)::int FROM comments c WHERE c.post_id=p.id AND c.deleted_at IS NULL) AS comments_count,
+                EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=$2) AS is_liked,
+                EXISTS(SELECT 1 FROM saved_posts s WHERE s.post_id=p.id AND s.user_id=$2) AS is_saved,
+                COALESCE((SELECT json_agg(json_build_object('key',pm.storage_key,'type',pm.media_type,'mimeType',pm.mime_type) ORDER BY pm.created_at)
+                          FROM post_media pm WHERE pm.post_id=p.id),'[]'::json) AS media
+         FROM posts p JOIN users u ON u.id=p.author_id
+         WHERE p.author_id=$1 AND p.deleted_at IS NULL
+           AND ($3::timestamptz IS NULL OR (p.created_at,p.id)<($3::timestamptz,$4::uuid))
+         ORDER BY p.created_at DESC,p.id DESC LIMIT $5`,
+        [ownerId, req.user.sub, cursor?.createdAt ?? null, cursor?.id ?? null, limit + 1]);
+      rows = result.rows.map((r) => ({ ...r, authorId:r.author_id,
+        author:{id:r.author_id,username:r.username,displayName:r.display_name,avatarKey:r.avatar_key},
+        media:(r.media ?? []).map((m) => { const base=(process.env.MEDIA_PUBLIC_BASE_URL||'').replace(/\/$/,''); const url=/^https?:\/\//i.test(m.key)?m.key:(base?`${base}/${String(m.key).split('/').map(encodeURIComponent).join('/')}`:null); return {...m,id:m.key,url,playbackUrl:url,downloadUrl:url}; }),
+        likeCount:r.likes_count,commentCount:r.comments_count,likedByMe:r.is_liked,savedByMe:r.is_saved,
+        createdAt:r.created_at,updatedAt:r.updated_at }));
+    }
+    const hasMore = rows.length > limit;
+    if (hasMore) rows = rows.slice(0, limit);
+    const last = rows[rows.length - 1];
+    return res.json({ items: rows, nextCursor: hasMore && last ? createCursor({ created_at:last.created_at, id:last.id }) : null });
   } catch (error) { return next(error); }
-});
+}
+router.get('/users/:userId/posts', listProfileContent);
+router.get('/:username/posts', listProfileContent);
 router.get("/:username", getProfile);
 
 export default router;

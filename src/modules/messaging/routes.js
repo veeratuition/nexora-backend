@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { createHmac } from 'node:crypto';
-import { sendIncomingCallPush } from '../../services/push.js';
+import { sendIncomingCallPush, sendMessagePush } from '../../services/push.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { pool } from '../../config/db.js';
 
@@ -20,7 +20,7 @@ function publicMediaUrl(key) {
 function mediaContentType(key, messageType) {
   const ext = String(key || '').split('.').pop()?.toLowerCase();
   if (messageType === 'video' || ['mp4','mov','m4v','webm'].includes(ext)) return ext === 'mov' ? 'video/quicktime' : 'video/mp4';
-  if (messageType === 'audio' || ['m4a','aac','mp3','ogg','wav'].includes(ext)) return 'audio/mpeg';
+  if (messageType === 'audio' || ['m4a','aac','mp3','ogg','wav'].includes(ext)) return ({m4a:'audio/mp4',aac:'audio/aac',ogg:'audio/ogg',mp3:'audio/mpeg',wav:'audio/wav'})[ext] || 'audio/mp4';
   const types = { jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', webp:'image/webp', pdf:'application/pdf' };
   return types[ext] || (messageType === 'file' ? 'application/octet-stream' : 'image/jpeg');
 }
@@ -94,7 +94,7 @@ router.get('/conversations', async (req, res, next) => {
          WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.deleted_at IS NULL
            AND m.created_at>GREATEST(COALESCE(cm.last_read_at,'epoch'::timestamptz), COALESCE(cm.cleared_at,'epoch'::timestamptz))) AS unread_count
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
-       WHERE cm.user_id=$1 ORDER BY c.updated_at DESC LIMIT 100`,
+       WHERE cm.user_id=$1 AND cm.hidden_at IS NULL ORDER BY c.updated_at DESC LIMIT 100`,
       [uid(req)],
     );
     const conversations = result.rows.map((row) => ({
@@ -209,14 +209,19 @@ router.get('/conversations/:id', async (req, res, next) => {
   try {
     const result = await pool.query(
       `SELECT c.id,c.kind,c.title,c.updated_at,
+        cm.muted_until, cm.cleared_at,
         ARRAY(SELECT cm2.user_id::text FROM conversation_members cm2
           WHERE cm2.conversation_id=c.id ORDER BY cm2.joined_at) AS participant_ids,
         COALESCE((SELECT json_agg(json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key))
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
           WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2),'[]'::json) AS participants,
-        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key)
+        (SELECT json_build_object('id',u.id,'username',u.username,'displayName',u.display_name,'photoUrl',u.avatar_key,'avatarKey',u.avatar_key,
+          'presence',json_build_object('online',COALESCE(up.updated_at > NOW() - INTERVAL '90 seconds',FALSE),'lastSeenAt',up.last_seen_at))
           FROM conversation_members cm2 JOIN users u ON u.id=cm2.user_id
-          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2 LIMIT 1) AS peer
+          LEFT JOIN user_presence up ON up.user_id=u.id
+          WHERE cm2.conversation_id=c.id AND cm2.user_id<>$2 LIMIT 1) AS peer,
+        EXISTS(SELECT 1 FROM blocked_users b JOIN conversation_members peer ON peer.conversation_id=c.id AND peer.user_id<>$2
+          WHERE b.blocker_id=$2 AND b.blocked_user_id=peer.user_id) AS blocked
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
        WHERE c.id=$1 AND cm.user_id=$2`, [req.params.id, uid(req)]);
     if (!result.rowCount) return res.sendStatus(404);
@@ -225,7 +230,7 @@ router.get('/conversations/:id', async (req, res, next) => {
     const participants = (row.participants || []).map((item) => ({
       ...item, photoUrl: publicMediaUrl(item.photoUrl),
     }));
-    return res.json({ conversation: { ...row, peer, participants, current_user_id: uid(req) } });
+    return res.json({ conversation: { ...row, peer, participants, current_user_id: uid(req), muted: Boolean(row.muted_until && new Date(row.muted_until) > new Date()) } });
   } catch (error) { return next(error); }
 });
 
@@ -292,6 +297,17 @@ router.post('/:id/messages', async (req, res, next) => {
   try {
     const conversationId = req.params.id;
     if (!await isMember(conversationId, uid(req), client)) return res.sendStatus(404);
+    const blocked = await client.query(
+      `SELECT 1 FROM blocked_users b JOIN conversation_members peer
+         ON peer.conversation_id=$1 AND peer.user_id=b.blocked_user_id
+       WHERE b.blocker_id=peer.user_id AND b.blocked_user_id=$2
+       UNION ALL
+       SELECT 1 FROM blocked_users b JOIN conversation_members peer
+         ON peer.conversation_id=$1 AND peer.user_id=b.blocker_id
+       WHERE b.blocker_id=$2 AND b.blocked_user_id=peer.user_id LIMIT 1`,
+      [conversationId, uid(req)],
+    );
+    if (blocked.rowCount) return res.status(403).json({error:'USER_BLOCKED'});
     const body = String(req.body?.body ?? req.body?.text ?? '').trim();
     const suppliedKeys = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
     const mediaKey = req.body?.mediaKey || req.body?.mediaId || suppliedKeys[0] || null;
@@ -332,7 +348,10 @@ router.post('/:id/messages', async (req, res, next) => {
       return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' });
     }
     await client.query('UPDATE conversations SET updated_at=NOW() WHERE id=$1', [conversationId]);
-    const recipients = await client.query('SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND user_id<>$2', [conversationId, uid(req)]);
+    const recipients = await client.query(
+      'SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND user_id<>$2',
+      [conversationId, uid(req)]);
+    const sender = await client.query('SELECT COALESCE(display_name, username) AS name FROM users WHERE id=$1', [uid(req)]);
     await client.query(
       `INSERT INTO message_receipts(message_id,user_id)
        SELECT $1,user_id FROM conversation_members WHERE conversation_id=$2 AND user_id<>$3
@@ -347,6 +366,24 @@ router.post('/:id/messages', async (req, res, next) => {
       emitToConversation(req, conversationId, 'message:new', payload);
       emitToConversation(req, conversationId, 'message:created', payload);
       for (const recipient of recipients.rows) req.app.get('io')?.to(`user:${recipient.user_id}`).emit('conversation:updated', { conversationId, message });
+      // Messages remain persisted and available over realtime; FCM is sent only
+      // to conversation members whose mute window has expired.
+      try {
+        const recipientIds = recipients.rows.map((row) => row.user_id);
+        if (recipientIds.length) {
+          const devices = await pool.query(
+            `SELECT pd.token FROM push_devices pd
+             JOIN conversation_members cm ON cm.user_id=pd.user_id
+             WHERE cm.conversation_id=$1 AND pd.user_id = ANY($2::uuid[])
+               AND (cm.muted_until IS NULL OR cm.muted_until <= NOW())`,
+            [conversationId, recipientIds]);
+          await sendMessagePush(devices.rows.map((row) => row.token), {
+            conversationId, messageId: message.id, senderId: uid(req),
+            senderName: sender.rows[0]?.name || 'NEXORA user',
+            messageType: type, preview: type === 'audio' ? 'Voice message' : (body || 'You received a message'),
+          });
+        }
+      } catch (pushError) { console.error('Message push failed:', pushError.message); }
     }
     return res.status(created ? 201 : 200).json({ message, data: message, deduplicated: !created });
   } catch (error) {
@@ -503,6 +540,21 @@ router.post('/calls', async (req, res, next) => {
     if (conversationId && (!await isMember(conversationId, uid(req)) || !await isMember(conversationId, calleeId))) {
       return res.status(403).json({ error: 'CALL_NOT_ALLOWED' });
     }
+    const blockCheck = await pool.query(
+      `SELECT 1 FROM blocked_users WHERE (blocker_id=$1 AND blocked_user_id=$2)
+       OR (blocker_id=$2 AND blocked_user_id=$1) LIMIT 1`, [uid(req), calleeId]);
+    if (blockCheck.rowCount) return res.status(403).json({ error: 'USER_BLOCKED' });
+    // Prevent simultaneous active sessions for either participant. Expired
+    // ringing/accepted sessions are closed before checking for a new call.
+    await pool.query(
+      `UPDATE call_sessions SET status=CASE WHEN status='ringing' THEN 'missed' ELSE 'ended' END, ended_at=COALESCE(ended_at,NOW())
+       WHERE status IN ('ringing','accepted') AND started_at < NOW() - INTERVAL '2 minutes'`,
+    );
+    const busy = await pool.query(
+      `SELECT id FROM call_sessions WHERE status IN ('ringing','accepted')
+       AND (caller_id IN ($1,$2) OR callee_id IN ($1,$2)) LIMIT 1`, [uid(req), calleeId],
+    );
+    if (busy.rowCount) return res.status(409).json({ error: 'USER_BUSY', callId: busy.rows[0].id });
     const result = await pool.query(
       `INSERT INTO call_sessions(caller_id,callee_id,call_type,conversation_id)
        VALUES($1,$2,$3,$4) RETURNING *`, [uid(req), calleeId, callType, conversationId || null]);
@@ -529,26 +581,144 @@ router.post('/calls', async (req, res, next) => {
 });
 
 // Conversation actions used by the Flutter chat menu.
+// Compatibility endpoints used by the Flutter call controller. All state
+// transitions are participant-scoped and idempotent.
+router.get('/calls/:id/ice-config', async (req, res, next) => {
+  try {
+    const allowed = await pool.query(
+      `SELECT 1 FROM call_sessions WHERE id=$1 AND (caller_id=$2 OR callee_id=$2)`,
+      [req.params.id, uid(req)],
+    );
+    if (!allowed.rowCount) return res.sendStatus(404);
+    const urls = (process.env.TURN_URLS || '').split(',').map((v) => v.trim()).filter(Boolean);
+    const secret = process.env.TURN_SHARED_SECRET;
+    const ttl = Math.max(300, Math.min(86400, Number(process.env.TURN_CREDENTIAL_TTL_SECONDS || 3600)));
+    const iceServers = [{ urls: ['stun:stun.l.google.com:19302'] }];
+    if (urls.length && secret) {
+      const username = `${Math.floor(Date.now() / 1000) + ttl}:${uid(req)}`;
+      const credential = createHmac('sha1', secret).update(username).digest('base64');
+      iceServers.push({ urls, username, credential });
+    }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ data: { iceServers } });
+  } catch (error) { return next(error); }
+});
+
+router.post('/calls/:id/answer', async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      `UPDATE call_sessions SET status='accepted', answered_at=COALESCE(answered_at,NOW()), last_heartbeat_at=NOW()
+       WHERE id=$1 AND callee_id=$2 AND status='ringing' RETURNING *`,
+      [req.params.id, uid(req)],
+    );
+    if (!result.rowCount) {
+      const existing = await pool.query(
+        `SELECT * FROM call_sessions WHERE id=$1 AND (caller_id=$2 OR callee_id=$2)`,
+        [req.params.id, uid(req)],
+      );
+      if (!existing.rowCount || existing.rows[0].status !== 'accepted') return res.status(409).json({ error: 'CALL_NOT_ANSWERABLE' });
+      return res.json({ data: existing.rows[0] });
+    }
+    const call = result.rows[0];
+    const event = { callId: call.id, status: 'accepted', byUserId: uid(req) };
+    req.app.get('io')?.to(`user:${call.caller_id}`).emit('call:status', event);
+    req.app.get('io')?.to(`user:${call.callee_id}`).emit('call:status', event);
+    return res.json({ data: call });
+  } catch (error) { return next(error); }
+});
+
+router.post('/calls/:id/end', async (req, res, next) => {
+  try {
+    const reason = String(req.body?.reason || 'ended').toLowerCase();
+    const status = reason === 'timeout' ? 'missed' : reason === 'declined' ? 'declined' : 'ended';
+    const result = await pool.query(
+      `UPDATE call_sessions SET status=$2, ended_at=COALESCE(ended_at,NOW())
+       WHERE id=$1 AND (caller_id=$3 OR callee_id=$3)
+         AND status IN ('ringing','accepted') RETURNING *`,
+      [req.params.id, status, uid(req)],
+    );
+    if (!result.rowCount) {
+      const existing = await pool.query('SELECT * FROM call_sessions WHERE id=$1 AND (caller_id=$2 OR callee_id=$2)', [req.params.id, uid(req)]);
+      if (!existing.rowCount) return res.sendStatus(404);
+      return res.json({ data: existing.rows[0] });
+    }
+    const call = result.rows[0];
+    const event = { callId: call.id, status, byUserId: uid(req) };
+    const io = req.app.get('io');
+    io?.to(`user:${call.caller_id}`).emit('call:status', event);
+    io?.to(`user:${call.callee_id}`).emit('call:status', event);
+    io?.to(`user:${call.caller_id}`).emit('call:ended', event);
+    io?.to(`user:${call.callee_id}`).emit('call:ended', event);
+    return res.json({ data: call });
+  } catch (error) { return next(error); }
+});
+
 router.post('/:id/actions', async (req, res, next) => {
+  const client = await pool.connect();
   try {
     const conversationId = req.params.id;
     const userId = uid(req);
-    const action = String(req.body?.action || '').toLowerCase();
-    if (!['clear', 'delete'].includes(action)) {
-      return res.status(400).json({ error: 'UNSUPPORTED_CONVERSATION_ACTION' });
-    }
-    const result = await pool.query(
-      `UPDATE conversation_members SET cleared_at=NOW(), last_read_at=NOW()
-       WHERE conversation_id=$1 AND user_id=$2 RETURNING cleared_at`,
+    const requestedAction = String(req.body?.action || req.params.action || '').toLowerCase();
+    const action = ({ mute_notifications: 'mute', unmute_notifications: 'unmute', block_user: 'block', unblock_user: 'unblock', delete_chat: 'delete', clear_chat: 'clear' })[requestedAction] || requestedAction;
+    await client.query('BEGIN');
+    const membership = await client.query(
+      `SELECT cm.user_id, peer.user_id AS peer_id
+       FROM conversation_members cm
+       LEFT JOIN LATERAL (SELECT user_id FROM conversation_members x
+         WHERE x.conversation_id=cm.conversation_id AND x.user_id<>cm.user_id LIMIT 1) peer ON TRUE
+       WHERE cm.conversation_id=$1 AND cm.user_id=$2 FOR UPDATE OF cm`,
       [conversationId, userId],
     );
-    if (!result.rowCount) return res.sendStatus(404);
-    const clearedAt = result.rows[0].cleared_at;
-    req.app.get('io')?.to(`user:${userId}`).emit('conversation:cleared', {
-      conversationId, userId, clearedAt,
-    });
-    return res.json({ ok: true, clearedAt, data: { clearedAt } });
-  } catch (error) { return next(error); }
+    if (!membership.rowCount) { await client.query('ROLLBACK'); return res.sendStatus(404); }
+    const peerId = membership.rows[0].peer_id;
+    let data = {};
+    if (action === 'clear') {
+      const r = await client.query(
+        `UPDATE conversation_members SET cleared_at=NOW(),last_read_at=NOW()
+         WHERE conversation_id=$1 AND user_id=$2 RETURNING cleared_at`, [conversationId,userId]);
+      data = { clearedAt: r.rows[0].cleared_at };
+    } else if (action === 'delete') {
+      const r = await client.query(
+        `UPDATE conversation_members SET hidden_at=NOW() WHERE conversation_id=$1 AND user_id=$2 RETURNING hidden_at`,
+        [conversationId,userId]);
+      data = { deletedAt: r.rows[0].hidden_at };
+    } else if (action === 'mute' || action === 'unmute') {
+      let mutedUntil = null;
+      if (action === 'mute' && req.body?.muted !== false) {
+        const duration = String(req.body?.duration || 'always').toLowerCase();
+        const intervals = { '8_hours': "NOW() + INTERVAL '8 hours'", '1_week': "NOW() + INTERVAL '7 days'", 'always': "'infinity'::timestamptz" };
+        if (!intervals[duration]) { await client.query('ROLLBACK'); return res.status(400).json({error:'INVALID_MUTE_DURATION'}); }
+        const r = await client.query(`UPDATE conversation_members SET muted_until=${intervals[duration]} WHERE conversation_id=$1 AND user_id=$2 RETURNING muted_until`,[conversationId,userId]);
+        mutedUntil = r.rows[0].muted_until;
+      } else {
+        await client.query('UPDATE conversation_members SET muted_until=NULL WHERE conversation_id=$1 AND user_id=$2',[conversationId,userId]);
+      }
+      data = { muted: action === 'mute' && req.body?.muted !== false, mutedUntil };
+    } else if (action === 'block' || action === 'unblock') {
+      if (!peerId) { await client.query('ROLLBACK'); return res.status(400).json({error:'BLOCK_REQUIRES_DIRECT_CONVERSATION'}); }
+      if (action === 'block' && req.body?.blocked !== false) {
+        await client.query('INSERT INTO blocked_users(blocker_id,blocked_user_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[userId,peerId]);
+      } else {
+        await client.query('DELETE FROM blocked_users WHERE blocker_id=$1 AND blocked_user_id=$2',[userId,peerId]);
+      }
+      data = { blocked: action === 'block' && req.body?.blocked !== false };
+    } else if (action === 'report') {
+      // Reporting is not silently accepted without an existing report schema.
+      await client.query('ROLLBACK');
+      return res.status(501).json({error:'REPORTING_NOT_CONFIGURED'});
+    } else {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'UNSUPPORTED_CONVERSATION_ACTION' });
+    }
+    await client.query('COMMIT');
+    const io = req.app.get('io');
+    io?.to(`user:${userId}`).emit(action === 'delete' ? 'conversation:deleted' : action === 'clear' ? 'conversation:cleared' : 'conversation:action', {conversationId,userId,action,...data});
+    if (peerId && action === 'block') io?.to(`user:${peerId}`).emit('user:blocked', {userId});
+    return res.json({ok:true,action,data,...data});
+  } catch (error) {
+    await client.query('ROLLBACK').catch(()=>{});
+    return next(error);
+  } finally { client.release(); }
 });
 
 // Keep the static history route before /calls/:id so Express does not
@@ -611,7 +781,7 @@ router.get('/calls/:id', async (req, res, next) => {
        FROM call_sessions c JOIN users u ON u.id=c.caller_id
        WHERE c.id=$1 AND (c.caller_id=$2 OR c.callee_id=$2)`, [req.params.id, uid(req)]);
     if (!result.rowCount) return res.sendStatus(404);
-    return res.json({ call: result.rows[0] });
+    return res.json({ call: result.rows[0], data: result.rows[0] });
   } catch (error) { return next(error); }
 });
 

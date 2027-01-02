@@ -34,3 +34,35 @@ export async function sendIncomingCallPush(tokens, data) {
   }
   return { sent, failed: tokens.length - sent, stale };
 }
+
+
+export async function sendMessagePush(tokens, data) {
+  if (!tokens.length || !process.env.FIREBASE_SERVICE_ACCOUNT_JSON) return { sent: 0, configured: false };
+  const auth = await accessToken();
+  let sent = 0;
+  const stale = [];
+  const payloadData = Object.fromEntries(Object.entries({
+    type: 'message', conversationId: data.conversationId, messageId: data.messageId,
+    senderId: data.senderId, messageType: data.messageType || 'text',
+  }).filter(([, value]) => value != null).map(([key, value]) => [key, String(value)]));
+  for (const token of tokens) {
+    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${auth.projectId}/messages:send`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${auth.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: {
+        token,
+        data: payloadData,
+        android: { priority: 'high', notification: {
+          channel_id: 'nexora_messages', priority: 'PRIORITY_HIGH',
+          title: data.senderName || 'New message',
+          body: data.messageType === 'audio' ? 'Voice message' : (data.preview || 'You received a message'),
+          sound: 'default',
+        } },
+        apns: { headers: { 'apns-priority': '10' }, payload: { aps: { sound: 'default' } } },
+      } }),
+    });
+    if (response.ok) sent++;
+    else if ([400, 404].includes(response.status)) stale.push(token);
+  }
+  return { sent, failed: tokens.length - sent, stale };
+}
