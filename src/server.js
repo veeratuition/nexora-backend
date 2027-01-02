@@ -18,7 +18,7 @@ import privacyRoutes from "./modules/privacy/routes.js";
 import contactsRoutes from "./modules/contacts/routes.js";
 import { checkDatabase, migrateDatabase, pool } from "./config/db.js";
 
-const required = ["DATABASE_URL", "JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET"];
+const required = ["DATABASE_URL", "JWT_ACCESS_SECRET", "JWT_REFRESH_SECRET", "CONTACT_MATCH_SECRET"];
 
 for (const key of required) {
   if (!process.env[key]) {
@@ -29,9 +29,10 @@ for (const key of required) {
 
 if (
   process.env.JWT_ACCESS_SECRET.length < 32 ||
-  process.env.JWT_REFRESH_SECRET.length < 32
+  process.env.JWT_REFRESH_SECRET.length < 32 ||
+  Buffer.byteLength(process.env.CONTACT_MATCH_SECRET, "utf8") < 32
 ) {
-  console.error("JWT secrets must each be at least 32 characters.");
+  console.error("JWT secrets and CONTACT_MATCH_SECRET must each be at least 32 bytes.");
   process.exit(1);
 }
 

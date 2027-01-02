@@ -3,6 +3,7 @@ import { pool } from "../config/db.js";
 import { createAccessToken, createRefreshToken, hashToken } from "../utils/tokens.js";
 import { loginSchema, registerSchema } from "../modules/auth/schemas.js";
 import { z } from "zod";
+import { phoneHash } from "../utils/phone_hash.js";
 
 function refreshExpiry() {
   const days = Number(process.env.REFRESH_TOKEN_DAYS || 365);
@@ -17,10 +18,10 @@ export async function register(req, res, next) {
     try {
       await client.query("BEGIN");
       const created = await client.query(
-        `INSERT INTO users (phone, username, password_hash, display_name)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO users (phone, phone_hash, username, password_hash, display_name)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING id, phone, username, display_name, created_at`,
-        [input.phone, input.username, passwordHash, input.displayName]
+        [input.phone, phoneHash(input.phone), input.username, passwordHash, input.displayName]
       );
       const user = created.rows[0];
       const refreshToken = createRefreshToken();

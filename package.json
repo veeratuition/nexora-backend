@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "backfill:phone-hashes": "node scripts/backfill-phone-hashes.js"
   },
   "engines": {
     "node": ">=20"

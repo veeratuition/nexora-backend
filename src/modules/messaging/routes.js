@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { createHmac } from 'node:crypto';
+import { phoneHash, normalizePhone } from '../../utils/phone_hash.js';
 import { sendIncomingCallPush, sendMessagePush } from '../../services/push.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { pool } from '../../config/db.js';
@@ -94,7 +95,7 @@ router.get('/conversations', async (req, res, next) => {
          WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.deleted_at IS NULL
            AND m.created_at>GREATEST(COALESCE(cm.last_read_at,'epoch'::timestamptz), COALESCE(cm.cleared_at,'epoch'::timestamptz))) AS unread_count
        FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id
-       WHERE cm.user_id=$1 AND cm.hidden_at IS NULL ORDER BY c.updated_at DESC,c.id DESC LIMIT 100`,
+       WHERE cm.user_id=$1 AND cm.hidden_at IS NULL ORDER BY c.updated_at DESC LIMIT 100`,
       [uid(req)],
     );
     const conversations = result.rows.map((row) => ({
@@ -184,18 +185,9 @@ router.post('/conversations', async (req, res, next) => {
 });
 
 router.post('/direct-by-phone', async (req, res, next) => {
-  let phone = String(req.body?.phoneNumber || '').trim().replace(/[^0-9+]/g, '');
-  if (phone.startsWith('00')) phone = `+${phone.slice(2)}`;
-  if (!phone.startsWith('+')) {
-    if (/^[6-9]\d{9}$/.test(phone)) phone = `+91${phone}`;
-    else if (/^0[6-9]\d{9}$/.test(phone)) phone = `+91${phone.slice(1)}`;
-    else if (/^91[6-9]\d{9}$/.test(phone)) phone = `+${phone}`;
-  }
-  if (!/^\+[1-9]\d{7,14}$/.test(phone)) return res.status(400).json({ error: 'INVALID_PHONE_NUMBER' });
-  const secret = process.env.CONTACT_MATCH_SECRET;
-  if (!secret) return res.status(503).json({ error: 'CONTACT_MATCH_NOT_CONFIGURED' });
-  const normalized = phone.startsWith('+') ? phone : `+${phone}`;
-  const hash = createHmac('sha256', secret).update(normalized).digest('hex');
+  let hash;
+  try { hash = phoneHash(normalizePhone(req.body?.phoneNumber)); }
+  catch { return res.status(400).json({ error: 'INVALID_PHONE_NUMBER' }); }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
